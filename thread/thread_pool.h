@@ -43,6 +43,17 @@ public:
         return true;
     }
 
+    // 排空超时后取消尚未开始的任务。正在执行的任务仍须通过 shutdown 等待。
+    void cancel_pending() {
+        std::deque<Job> cancelled;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+            cancelled.swap(workqueue_);
+        }
+        ready_.notify_all();
+    }
+
     // 由线程池的所有者调用，返回后才可以释放任务引用的资源。
     void shutdown() {
         {

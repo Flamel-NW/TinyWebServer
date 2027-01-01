@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote_plus, urlencode
 
 from concurrency import HOST, ROOT, get_page, server
 
@@ -128,21 +128,60 @@ def check_startup(binary, work, db_password):
 
 def check_migration(binary):
     tool = binary.with_name("migrate_users")
-    password = secrets.token_hex()
-    sql(f"INSERT INTO user_legacy VALUES ('existing','{password}'),('existing','{password}')")
-    expect_failure(tool, b"Cannot migrate account")
-    require(sql("SELECT COUNT(*) FROM user") == "0", "迁移失败未回滚")
-    sql("DELETE FROM user_legacy LIMIT 1")
-    subprocess.run([tool], check=True, timeout=15)
-    expect_failure(tool, b"Migration requires an empty user table")
-    require(sql("SELECT COUNT(*) FROM user_legacy") == "1", "迁移改动了源表")
+    form = ("--source", "form")
+    raw = ("--source", "raw")
+    expect_failure(tool, b"--source")
+    expect_failure(tool, b"--source", "--source", "unknown")
+
+    def legacy(rows):
+        # 使用十六进制传输合成字段，保持转义符及原始字节不变。
+        values = ",".join(f"(X'{n.encode().hex()}', X'{p.encode().hex()}')" for n, p in rows)
+        sql("DELETE FROM user_legacy; INSERT INTO user_legacy VALUES " + values)
+
+    secret = secrets.token_hex(12)
+    # 旧表中的编码长度可以超过 100，限制应用在解码后的字节上。
+    sql("ALTER TABLE user_legacy MODIFY username VARCHAR(400)")
+    legacy([("a+b", secret), ("a%20b", secret)])
+    expect_failure(tool, b"Duplicate", *form)
+    require(sql("SELECT COUNT(*) FROM user") == "0", "解码重名时写入了用户")
+    for name, password in [("bad%", secret), ("a%00b", secret), ("ok", secret + "%0D"),
+                           (quote_plus("测" * 34), secret), ("empty", "")]:
+        legacy([(name, password)])
+        expect_failure(tool, b"Legacy account", *form)
+    require(sql("SELECT COUNT(*) FROM user") == "0", "无效记录未被拒绝")
+
+    # 通过预检后让第二行写入违反目标表唯一约束，验证真实事务回滚。
+    legacy([("one", secret), ("two", secret)])
+    sql("CREATE TRIGGER duplicate_name BEFORE INSERT ON user FOR EACH ROW SET NEW.username='same'")
+    try:
+        expect_failure(tool, b"Cannot migrate account", *raw)
+    finally:
+        sql("DROP TRIGGER duplicate_name")
+    require(sql("SELECT COUNT(*) FROM user") == "0", "迁移写入失败未回滚")
+
+    original = ("literal+%20", secret + "+%26")
+    legacy([original])
+    subprocess.run([tool, *raw], check=True, timeout=15)
+    with server(binary, 0, 0) as (_, port):
+        require(post(port, *original) == "welcome", "原始值被错误解码")
+    sql("DELETE FROM user")
+
+    accounts = [("existing", secret), ("two words", secret), ("测试", secret),
+                ("symbols", secret + "+& =%"), ("literal+%20", secret + "%2B+"),
+                ("测" * 33 + "x", secret)]
+    legacy([(quote_plus(n), quote_plus(p)) for n, p in accounts])
+    subprocess.run([tool, *form], check=True, timeout=15)
+    expect_failure(tool, b"Migration requires an empty user table", *form)
+    require(sql("SELECT COUNT(*) FROM user_legacy") == str(len(accounts)) and
+            sql("SELECT COUNT(*) FROM user") == str(len(accounts)), "迁移前后行数不一致")
     sql("GRANT SELECT ON tws_test.user TO 'tws_app'@'localhost';"
         "REVOKE SELECT ON tws_test.* FROM 'tws_app'@'localhost'")
     with server(binary, 1, 3) as (_, port):
-        require(post(port, "existing", password) == "welcome", "迁移后无法登录")
+        for name, password in accounts:
+            require(post(port, name, password) == "welcome", "表单迁移后原始输入无法登录")
         sql("DELETE FROM user WHERE username='existing'")
-        require(post(port, "existing", password) == "logError", "登录仍使用缓存")
-    print("迁移失败回滚、原表保留、迁移后登录和运行时变更通过", flush=True)
+        require(post(port, "existing", secret) == "logError", "登录仍使用缓存")
+    print("旧表两种来源、解码预检、写入回滚、原表保留和迁移后登录通过", flush=True)
 
 
 def check_registration(binary, work, actor, db_password):
@@ -174,6 +213,41 @@ def check_registration(binary, work, actor, db_password):
     require(all(secret.encode() not in logs for secret in (name, password, db_password, *hashes,
                                                             "INSERT INTO", "password=")), "日志有敏感信息")
     print(f"actor={actor} 写入失败、12 路同名注册、独立盐和日志脱敏通过", flush=True)
+
+
+def check_account_shutdown(binary, actor):
+    name, password = secrets.token_hex(8), secrets.token_hex(16)
+    # 命名锁标记 INSERT 已执行到触发器。唯一的数据库租约仍由注册请求持有。
+    sql("CREATE TRIGGER hold_insert BEFORE INSERT ON user FOR EACH ROW "
+        "DO SLEEP(IF(GET_LOCK('tws_inserting', 0), 0.7, 0))")
+    try:
+        with server(binary, actor, 3, extra_args=("-c", "1", "-t", "3")) as (proc, port), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            registration = pool.submit(post, port, name, password, True)
+            deadline = time.monotonic() + 5
+            while sql("SELECT IS_USED_LOCK('tws_inserting') IS NOT NULL") != "1":
+                require(not registration.done() and time.monotonic() < deadline, "未观察到在途写入")
+                time.sleep(.01)
+            login = http.client.HTTPConnection(HOST, port, timeout=5)
+            try:
+                login.request("POST", "/2CGISQL.cgi", urlencode({"user": name, "password": password}),
+                              {"Content-Type": "application/x-www-form-urlencoded"})
+                # 后续静态请求已处理，登录在等连接，插入尚未完成。
+                get_page(port, "/", wait_close=True)
+                require(not registration.done(), "未在注册期间触发停机")
+                proc.terminate()
+                require(registration.result(timeout=5) == "log", "停机时注册响应缺失")
+                reply = login.getresponse()
+                require(reply.status == 200 and reply.getheader("Connection") == "close" and
+                        reply.read() == (ASSETS / "welcome.html").read_bytes(),
+                        "停机时等待租约的登录未完成")
+                require(proc.wait(timeout=5) == 0, "注册排空后未正常退出")
+            finally:
+                login.close()
+        require(sql(f"SELECT COUNT(*) FROM user WHERE username='{name}'") == "1", "注册写入结果异常")
+    finally:
+        sql("DROP TRIGGER hold_insert")
+    print(f"actor={actor} SIGTERM 在途注册、等待借用、响应及落库通过", flush=True)
 
 
 def check_log_shutdown(binary, work, actor, async_log):
@@ -245,6 +319,7 @@ def main():
             check_migration(binary)
             for actor in (0, 1):
                 check_registration(binary, work, actor, db_password)
+                check_account_shutdown(binary, actor)
                 for async_log in (0, 1):
                     check_log_shutdown(binary, work, actor, async_log)
             if args.full:

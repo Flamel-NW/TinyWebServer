@@ -19,6 +19,7 @@ void check_system(bool ok, const char* operation) {
 }
 
 constexpr auto idle_timeout = chrono::seconds(3 * Server::TIMESLOT);
+constexpr auto drain_timeout = chrono::seconds(5);
 }
 
 Server::Server(const Config& config)
@@ -48,6 +49,12 @@ Server::Server(const Config& config)
 Server::~Server() {
     if (listenfd_ >= 0)
         close(listenfd_);
+    // 正常排空后连接表为空。到期或异常退出时停止尚未开始的任务和在途 I/O。
+    if (!connections_.empty()) {
+        thread_pool_->cancel_pending();
+        for (auto& entry : connections_)
+            shutdown(entry.second.fd, SHUT_RDWR);
+    }
     // 工作线程最后一次投递完成结果前，连接、完成队列和 eventfd 均须有效。
     db_pool_.shutdown();
     thread_pool_->shutdown();
@@ -96,30 +103,59 @@ void Server::event_listen() {
 
 void Server::event_loop() {
     for (;;) {
-        int timeout = timers_.wait_ms(TimerUtil::Clock::now());
+        auto now = TimerUtil::Clock::now();
+        int timeout;
+        if (drain_deadline_) {
+            if (connections_.empty() || now >= *drain_deadline_)
+                return;
+            timeout = chrono::ceil<chrono::milliseconds>(*drain_deadline_ - now).count();
+        } else {
+            timeout = timers_.wait_ms(now);
+        }
         int number = epoll_wait(epollfd_, events_, MAX_EVENT_NUMBER, timeout);
         if (number < 0 && errno == EINTR)
             continue;
         check_system(number >= 0, "epoll_wait");
 
         for (int i = 0; i < number; ++i) {
+            if (drain_deadline_ && TimerUtil::Clock::now() >= *drain_deadline_)
+                return;
             uint64_t id = events_[i].data.u64;
             if (id == STOP_SIGNAL) {
                 signalfd_siginfo info;
                 while (read(signal_fd_, &info, sizeof(info)) > 0) {}
-                return;
-            }
-            if (id == LISTENER)
-                accept_client_data();
-            else if (id == COMPLETIONS)
+                if (!drain_deadline_)
+                    begin_drain();
+            } else if (id == LISTENER) {
+                if (!drain_deadline_)
+                    accept_client_data();
+            } else if (id == COMPLETIONS) {
                 handle_completions();
-            else
+            } else {
                 dispatch(id, events_[i].events);
+            }
         }
 
-        auto now = TimerUtil::Clock::now();
+        if (drain_deadline_)
+            continue;
+        now = TimerUtil::Clock::now();
         while (auto* timer = timers_.pop_expired(now))
             close_conn(timer->id);
+    }
+}
+
+void Server::begin_drain() {
+    drain_deadline_ = TimerUtil::Clock::now() + drain_timeout;
+    close(listenfd_);
+    listenfd_ = -1;
+    // 只排空已经派发的请求和等可写的响应。空闲或仍在等待读取的连接直接关闭。
+    for (auto it = connections_.begin(); it != connections_.end();) {
+        auto current = it++;
+        Connection& conn = current->second;
+        if (!conn.pending && !conn.http.has_pending_write())
+            close_conn(current->first);
+        else
+            conn.http.stop_keep_alive();
     }
 }
 
@@ -198,8 +234,13 @@ void Server::dispatch(uint64_t id, uint32_t events) {
         return;
     }
 
-    delay_timer(conn.timer);
     const bool writing = events & EPOLLOUT;
+    if (drain_deadline_ && !writing) {
+        close_conn(id);
+        return;
+    }
+    if (!drain_deadline_)
+        delay_timer(conn.timer);
     const bool half_closed = events & EPOLLRDHUP;
     // Proactor 在事件循环读写，Reactor 将非阻塞 I/O 一并交给工作线程。
     if (actor_pattern_) {
@@ -276,7 +317,9 @@ void Server::handle_completions() {
 
 void Server::apply_result(uint64_t id, HttpConn::Action action) {
     Connection& conn = connections_.at(id);
-    if (conn.closing || action == HttpConn::Action::Close) {
+    // 停机时不再读取新请求，也不派发同一批数据中的下一条流水线请求。
+    if (conn.closing || action == HttpConn::Action::Close ||
+        (drain_deadline_ && action != HttpConn::Action::Write)) {
         close_conn(id);
         return;
     }

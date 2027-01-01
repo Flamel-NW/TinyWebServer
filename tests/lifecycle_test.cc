@@ -83,6 +83,24 @@ void test_pool() {
     ThreadPool idle(3);
 }
 
+void test_pool_cancel() {
+    // 超过排空期限时只取消排队任务，当前任务退出前仍保留其依赖。
+    std::promise<void> running, finish;
+    std::atomic<int> finished{0};
+    ThreadPool cancelling(1);
+    check(cancelling.append([&] {
+        running.set_value();
+        finish.get_future().wait();
+        ++finished;
+    }));
+    running.get_future().wait();
+    check(cancelling.append([&] { ++finished; }));
+    cancelling.cancel_pending();
+    finish.set_value();
+    cancelling.shutdown();
+    check(finished == 1 && !cancelling.append([] {}));
+}
+
 void test_queue_shutdown() {
     BlockingQueue<int> queue(2);
     check(queue.push(1) && queue.push(2));
@@ -168,6 +186,8 @@ int main(int argc, char** argv) {
         test_timers();
     else if (argc == 2 && std::string(argv[1]) == "pool")
         test_pool();
+    else if (argc == 2 && std::string(argv[1]) == "cancel")
+        test_pool_cancel();
     else if (argc == 2 && std::string(argv[1]) == "queue")
         test_queue_shutdown();
     else if (argc == 2 && std::string(argv[1]) == "fifo")

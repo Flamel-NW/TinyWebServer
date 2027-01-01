@@ -9,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <unordered_map>
@@ -32,7 +33,7 @@ public:
 private:
     enum : uint64_t { LISTENER, STOP_SIGNAL, COMPLETIONS, FIRST_CLIENT };
 
-    // 事件循环独占连接表。任务在途时只有工作线程访问 http。
+    // 事件循环独占连接表。任务在途时主线程只可设置 http 的原子关闭标志。
     struct Connection {
         int fd;
         HttpConn http;
@@ -47,6 +48,7 @@ private:
     };
 
     void accept_client_data();
+    void begin_drain();
     void dispatch(uint64_t id, uint32_t events);
     void submit(uint64_t id, HttpConn::Action operation, bool half_closed = false);
     void post_completion(Completion result);
@@ -73,6 +75,7 @@ private:
     uint64_t next_id_ = FIRST_CLIENT;
     std::unordered_map<uint64_t, Connection> connections_;
     TimerList timers_;
+    std::optional<TimerUtil::Clock::time_point> drain_deadline_;
     std::mutex completion_mutex_;
     std::deque<Completion> completions_;
     ConnPool db_pool_;

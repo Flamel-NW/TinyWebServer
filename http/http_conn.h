@@ -3,6 +3,7 @@
 
 #include "http_request.h"
 
+#include <atomic>
 #include <sys/uio.h>
 #include <string>
 
@@ -35,6 +36,9 @@ public:
     bool read_once(bool half_closed = false);
     Action process();
     Action write();
+    // 事件循环可在任务执行中请求关闭。仅在没有在途任务时查询待写字节。
+    void stop_keep_alive() { close_after_response_ = true; }
+    bool has_pending_write() const { return bytes_unsent_ != 0; }
 
 private:
     Action do_request();
@@ -50,6 +54,7 @@ private:
     bool trig_mode_ = false;
     bool eof_ = false;
     bool keep_alive_ = false;
+    std::atomic<bool> close_after_response_{false};
 
     HttpRequest request_;
     std::string input_;

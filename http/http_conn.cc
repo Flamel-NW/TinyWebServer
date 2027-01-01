@@ -240,6 +240,8 @@ HttpConn::Action HttpConn::error(int status, const char* reason) {
 }
 
 void HttpConn::make_header(int status, const char* reason, const char* type, size_t length) {
+    if (close_after_response_)
+        keep_alive_ = false;
     response_.clear();
     response_.reserve(160 + (length <= small_file_limit ? length : 0));
     response_.append("HTTP/1.1 ").append(to_string(status)).append(" ").append(reason);

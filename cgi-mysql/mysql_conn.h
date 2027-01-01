@@ -21,7 +21,8 @@ public:
     ConnPool(const ConnPool&) = delete;
     ConnPool& operator=(const ConnPool&) = delete;
 
-    // 超时、停机或重连失败均返回空租约。租约可在池关闭后安全释放。
+    // 优先使用健康的空闲连接。等待超时、停机或无可用连接时返回空租约。
+    // 超时限制池内等待，正在进行的 MySQL 调用受客户端超时控制。
     Lease acquire(std::chrono::milliseconds timeout = std::chrono::seconds(1));
     bool stopped() const;
     void shutdown();

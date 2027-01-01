@@ -1,10 +1,12 @@
 """真实 HTTP/1.1 联调。仅 --accounts 会往测试库写入一个随机测试账户。"""
 
 import argparse
+from contextlib import closing
 import http.client
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import subprocess
 import tempfile
@@ -101,6 +103,37 @@ def check_download(port, filename, mime):
         conn.close()
 
 
+def check_download_shutdown(binary, actor, stalled):
+    with server(binary, actor, 3) as (proc, port), \
+            socket.create_connection((HOST, port), timeout=8) as sock, sock.makefile("rb") as stream, \
+            closing(http.client.HTTPConnection(HOST, port, timeout=3)) as idle:
+        check_page(idle, "/", "judge.html")
+        # 只读取响应头，留足够大的正文迫使服务器等待 EPOLLOUT。
+        sock.sendall(b"GET /xxx.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                     b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        if stream.readline() != b"HTTP/1.1 200 OK\r\n":
+            raise RuntimeError("停机下载响应头异常")
+        length = int(http.client.parse_headers(stream)["Content-Length"])
+        path = ASSETS / "xxx.mp4"
+        if length != path.stat().st_size:
+            raise RuntimeError("停机下载长度异常")
+        start = time.monotonic()
+        proc.send_signal(signal.SIGINT if stalled else signal.SIGTERM)
+        if idle.sock is None or idle.sock.recv(1):
+            raise RuntimeError("停机未关闭空闲连接")
+        if stalled:
+            if proc.wait(timeout=8) != 0 or not 4.5 <= time.monotonic() - start <= 8:
+                raise RuntimeError("未按排空期限停止慢读连接")
+        else:
+            with path.open("rb") as src:
+                while chunk := src.read(65536):
+                    if stream.read(len(chunk)) != chunk:
+                        raise RuntimeError("停机丢失尚未写完的正文")
+            if stream.read(1) or proc.wait(timeout=3) != 0:
+                raise RuntimeError("停机后仍派发流水线请求或未及时退出")
+    print(f"actor={actor} 停机下载 stalled={stalled} 通过", flush=True)
+
+
 def check_file_status(binary):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work) / "root"
@@ -181,6 +214,8 @@ def main():
                 check_download(port, "xxx.jpg", "image/jpeg")
                 check_download(port, "xxx.mp4", "video/mp4")
             print(f"actor={actor} mode={mode} 长连接、连续请求、半关闭和完整下载通过", flush=True)
+        check_download_shutdown(binary, actor, False)
+        check_download_shutdown(binary, actor, True)
     with tempfile.TemporaryDirectory() as empty:
         # 工作目录没有 root/，默认资源应随二进制一起部署。
         with server(binary, 1, 3, empty) as (_, port):

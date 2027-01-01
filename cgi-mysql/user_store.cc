@@ -1,4 +1,5 @@
 #include "user_store.h"
+#include "url_codec.h"
 
 #include <mysqld_error.h>
 #include <sodium.h>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 using namespace std;
 
@@ -54,9 +56,48 @@ MYSQL_BIND text_param(string_view text) {
     return param;
 }
 
-bool valid_legacy_field(const char* value, size_t length) {
-    return value && length && length <= 100 &&
-           none_of(value, value + length, [](unsigned char c) { return c < 0x20 || c == 0x7f; });
+bool legacy_field(string_view input, UserStore::LegacySource source, string& value) {
+    if (source == UserStore::LegacySource::Form)
+        return url::decode_credential(input, value);
+    if (input.empty() || input.size() > 100 ||
+        any_of(input.begin(), input.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; }))
+        return false;
+    value.assign(input);
+    return true;
+}
+
+struct LegacyPassword {
+    char* raw;
+    size_t size;
+    string value;
+    ~LegacyPassword() {
+        if (raw)
+            sodium_memzero(raw, size);
+        sodium_memzero(value.data(), value.size());
+    }
+};
+
+// 两次流式读取同一个只读快照。预检只保留用户名，不缓存整表明文密码。
+template <typename Visit>
+void read_legacy(MYSQL* db, UserStore::LegacySource source, Visit visit) {
+    if (mysql_query(db, "SELECT username, passwd FROM user_legacy"))
+        throw runtime_error("Cannot read user_legacy (username, passwd)");
+    Rows rows(mysql_use_result(db), mysql_free_result);
+    if (!rows)
+        throw runtime_error("Cannot read user_legacy result");
+    while (MYSQL_ROW row = mysql_fetch_row(rows.get())) {
+        auto lengths = mysql_fetch_lengths(rows.get());
+        if (!lengths)
+            throw runtime_error("Cannot read legacy field lengths");
+        LegacyPassword password{row[1], lengths[1], {}};
+        string name;
+        if (!row[0] || !row[1] || !legacy_field({row[0], lengths[0]}, source, name) ||
+            !legacy_field({row[1], lengths[1]}, source, password.value))
+            throw runtime_error("Legacy account has invalid encoding or is outside supported form limits");
+        visit(name, password.value);
+    }
+    if (mysql_errno(db))
+        throw runtime_error("Error reading user_legacy");
 }
 
 bool hash_password(string_view password, char* hash) {
@@ -138,7 +179,7 @@ UserStore::Result UserStore::login(string_view name, string_view password) {
         ? Result::Success : Result::Invalid;
 }
 
-void UserStore::migrate_legacy() {
+void UserStore::migrate_legacy(LegacySource source) {
     auto reader = pool_.acquire();
     auto writer = pool_.acquire();
     if (!reader || !writer || mysql_query(writer.get(), "SELECT 1 FROM `user` LIMIT 1"))
@@ -146,28 +187,30 @@ void UserStore::migrate_legacy() {
     Rows target(mysql_store_result(writer.get()), mysql_free_result);
     if (!target || mysql_num_rows(target.get()) != 0)
         throw runtime_error("Migration requires an empty user table");
-    if (mysql_query(reader.get(), "SELECT username, passwd FROM user_legacy"))
-        throw runtime_error("Cannot read user_legacy (username, passwd)");
-    Rows rows(mysql_use_result(reader.get()), mysql_free_result);
-    if (!rows || mysql_query(writer.get(), "START TRANSACTION"))
-        throw runtime_error("Cannot start user migration");
+    if (mysql_query(reader.get(), "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ") ||
+        mysql_query(reader.get(), "START TRANSACTION READ ONLY"))
+        throw runtime_error("Cannot start legacy snapshot");
     try {
-        while (MYSQL_ROW row = mysql_fetch_row(rows.get())) {
-            auto lengths = mysql_fetch_lengths(rows.get());
-            if (!lengths || !valid_legacy_field(row[0], lengths[0]) ||
-                !valid_legacy_field(row[1], lengths[1]))
-                throw runtime_error("Legacy account outside supported form limits");
-            char hash[crypto_pwhash_STRBYTES];
-            bool ok = hash_password({row[1], lengths[1]}, hash);
-            sodium_memzero(row[1], lengths[1]);
-            if (!ok || insert_user(writer.get(), {row[0], lengths[0]}, hash) != Result::Success)
-                throw runtime_error("Cannot migrate account. Check target table and permissions.");
+        {
+            unordered_set<string> names;
+            read_legacy(reader.get(), source, [&](const string& name, string_view) {
+                if (!names.insert(name).second)
+                    throw runtime_error("Duplicate username after legacy conversion");
+            });
         }
-        if (mysql_errno(reader.get()))
-            throw runtime_error("Error reading user_legacy");
+        if (mysql_query(writer.get(), "START TRANSACTION"))
+            throw runtime_error("Cannot start user migration");
+        read_legacy(reader.get(), source, [&](string_view name, string_view password) {
+            char hash[crypto_pwhash_STRBYTES];
+            if (!hash_password(password, hash) || insert_user(writer.get(), name, hash) != Result::Success)
+                throw runtime_error("Cannot migrate account. Check target table and permissions.");
+        });
+        if (mysql_commit(reader.get()))
+            throw runtime_error("Cannot finish legacy snapshot");
         if (mysql_commit(writer.get()))
             throw runtime_error("Migration commit failed. Verify target before retrying.");
     } catch (...) {
+        mysql_rollback(reader.get());
         mysql_rollback(writer.get());
         throw;
     }

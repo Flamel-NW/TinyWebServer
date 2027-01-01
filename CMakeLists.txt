@@ -17,6 +17,7 @@ add_library(tiny_http STATIC
     ./cgi-mysql/user_store.cc
     ./http/http_conn.cc
     ./http/http_request.cc
+    ./http/url_codec.cc
     ./log/log.cc
 )
 target_compile_features(tiny_http PUBLIC cxx_std_17)
@@ -58,6 +59,8 @@ if(BUILD_TESTING)
     add_test(NAME config_validation COMMAND config_test)
     add_test(NAME cli_help COMMAND TinyWebServer --help)
     set_tests_properties(cli_help PROPERTIES PASS_REGULAR_EXPRESSION "--root" TIMEOUT 5)
+    add_test(NAME migration_help COMMAND migrate_users --help)
+    set_tests_properties(migration_help PROPERTIES PASS_REGULAR_EXPRESSION "--source form[|]raw" TIMEOUT 5)
 
     add_executable(lifecycle_test tests/lifecycle_test.cc timer/timer.cc)
     target_compile_features(lifecycle_test PRIVATE cxx_std_17)
@@ -65,10 +68,11 @@ if(BUILD_TESTING)
     target_link_libraries(lifecycle_test PRIVATE Threads::Threads)
     add_test(NAME timer_lifecycle COMMAND lifecycle_test timer)
     add_test(NAME thread_pool_shutdown COMMAND lifecycle_test pool)
+    add_test(NAME thread_pool_cancel COMMAND lifecycle_test cancel)
     add_test(NAME queue_shutdown COMMAND lifecycle_test queue)
     add_test(NAME queue_fifo_timeout COMMAND lifecycle_test fifo)
     add_test(NAME queue_concurrent COMMAND lifecycle_test concurrent)
-    set_tests_properties(timer_lifecycle thread_pool_shutdown queue_shutdown
+    set_tests_properties(timer_lifecycle thread_pool_shutdown thread_pool_cancel queue_shutdown
         queue_fifo_timeout queue_concurrent PROPERTIES TIMEOUT 10)
 
     add_executable(log_test tests/log_test.cc)
