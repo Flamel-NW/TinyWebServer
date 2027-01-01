@@ -1,2 +1,6 @@
 # Cargo 构建产物
 /target/
+
+# 运行日志
+/*_ServerLog
+/*_ServerLog.*
