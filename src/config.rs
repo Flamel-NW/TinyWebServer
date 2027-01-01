@@ -1,3 +1,5 @@
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 pub const USAGE: &str = "用法  main [选项]
@@ -28,7 +30,9 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>, String> {
+    pub fn parse<T: Into<OsString>>(
+        args: impl IntoIterator<Item = T>,
+    ) -> Result<Option<Self>, String> {
         let mut config = Self {
             port: 81,
             connections: 8,
@@ -42,36 +46,44 @@ impl Config {
             root: PathBuf::new(),
         };
         let mut help = false;
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().map(Into::<OsString>::into);
         while let Some(arg) = args.next() {
-            if matches!(arg.as_str(), "--help" | "-h") {
+            let arg = arg.as_bytes();
+            if arg == b"--" {
+                if args.next().is_some() {
+                    return Err("不接受位置参数，请使用 --help 查看用法".into());
+                }
+                break;
+            }
+            if matches!(arg, b"--help" | b"-h") {
                 help = true;
                 continue;
             }
-            let (flag, attached) = if arg == "--root" {
+            // 选项名和数值是 ASCII，路径可以包含任意 Linux 文件名字节。
+            let (flag, attached) = if arg == b"--root" {
                 ("-r", None)
-            } else if let Some(value) = arg.strip_prefix("--root=") {
+            } else if let Some(value) = arg.strip_prefix(b"--root=") {
                 ("-r", Some(value))
             } else if let Some(
                 flag @ ("-p" | "-c" | "-t" | "-a" | "-m" | "-o" | "-w" | "-l" | "-r"),
-            ) = arg.get(..2)
+            ) = arg.get(..2).and_then(|s| std::str::from_utf8(s).ok())
             {
                 (flag, arg.get(2..).filter(|v| !v.is_empty()))
             } else {
                 return Err("未知选项或位置参数，请使用 --help 查看用法".into());
             };
             let value = attached
-                .map(str::to_owned)
+                .map(|bytes| OsStr::from_bytes(bytes).to_owned())
                 .or_else(|| args.next())
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| format!("{flag} 缺少参数"))?;
             let number = |min: u16, max: u16| {
                 value
-                    .parse::<u16>()
-                    .ok()
+                    .to_str()
+                    .and_then(|s| s.parse::<u16>().ok())
                     .filter(|n| {
                         (min..=max).contains(n)
-                            && value.bytes().all(|c| c.is_ascii_digit())
+                            && value.as_bytes().iter().all(u8::is_ascii_digit)
                             && (max >= 10 || value.len() == 1)
                     })
                     .ok_or_else(|| format!("{flag} 需要范围内的整数 {min}–{max}"))
@@ -111,6 +123,36 @@ mod tests {
 
     fn parse(args: &str) -> Result<Option<Config>, String> {
         Config::parse(args.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn root_preserves_path_bytes() {
+        let path = OsStr::from_bytes(b"my pages/\xff");
+        for flag in ["-r", "--root"] {
+            let config = Config::parse([OsStr::new(flag), path]).unwrap().unwrap();
+            assert_eq!(config.root.as_os_str(), path);
+        }
+        for prefix in ["-r", "--root="] {
+            let mut arg = OsString::from(prefix);
+            arg.push(path);
+            let config = Config::parse([arg]).unwrap().unwrap();
+            assert_eq!(config.root.as_os_str(), path);
+        }
+        for option in ["-r", "--root"] {
+            assert!(Config::parse([option, ""]).is_err());
+        }
+    }
+
+    #[test]
+    fn end_of_options_and_invalid_bytes() {
+        assert_eq!(parse("-p 9006 --").unwrap().unwrap().port, 9006);
+        assert!(parse("--help --").unwrap().is_none());
+        assert!(parse("-- -p 9006").is_err());
+        assert!(parse("-h -- path").is_err());
+        let invalid = OsStr::from_bytes(b"\xff");
+        assert!(Config::parse([invalid]).is_err());
+        assert!(Config::parse([OsStr::new("-p"), invalid]).is_err());
+        assert!(Config::parse([OsStr::from_bytes(b"-m\xff")]).is_err());
     }
 
     #[test]

@@ -6,7 +6,7 @@ const USAGE: &str = "用法  migrate_users --source form|raw
   raw   原样读取旧表的二进制字段";
 
 fn main() -> ExitCode {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let source = match args.as_slice() {
         [flag] if flag == "--help" => {
             println!("{USAGE}");
