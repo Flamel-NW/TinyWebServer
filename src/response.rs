@@ -236,6 +236,59 @@ mod tests {
     }
 
     #[test]
+    fn resume_interim_after_partial_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let mut reply = Response::interim();
+        // 先写出部分状态行，下一次写必须从原偏移恢复。
+        server.write_all(&reply.buffer[..9]).unwrap();
+        reply.sent = 9;
+        reply.write(&server, true).unwrap();
+        assert!(!reply.pending());
+        drop(server);
+        let mut bytes = Vec::new();
+        client.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+
+    #[test]
+    fn sendfile_resumes_after_would_block() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        SockRef::from(&server).set_send_buffer_size(8192).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let site = Site::open(Path::new("root")).unwrap();
+        let mut reply = site.serve(b"/xxx.jpg", false).unwrap();
+        let mut expected = reply.buffer.clone();
+        let image = std::fs::read("root/xxx.jpg").unwrap();
+
+        // 客户端暂不读取，正文远大于 TCP 缓冲区。多次写入直到内核返回 WouldBlock。
+        reply.write(&server, false).unwrap();
+        let (_, left) = reply.file.as_ref().unwrap();
+        assert!(*left > 0 && *left < image.len());
+        expected.extend_from_slice(&image);
+
+        server.set_nonblocking(false).unwrap();
+        SockRef::from(&server)
+            .set_send_buffer_size(512 * 1024)
+            .unwrap();
+        server
+            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        reply.write(&server, false).unwrap();
+        assert!(!reply.pending());
+        drop(server);
+        assert!(reader.join().unwrap() == expected);
+    }
+
+    #[test]
     fn resume_large_file_after_header() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
