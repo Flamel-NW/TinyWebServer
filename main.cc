@@ -1,13 +1,16 @@
 #include "config.h"
 #include "server.h"
 
+#include <cstdlib>
 #include <iostream>
 
 int main(int argc, char* argv[]) try {
-    Config::parse_arg(argc, argv);
-    Server server(Config::port_, Config::close_log_, Config::write_log_,
-        Config::conn_pool_size_, Config::thread_pool_size_,
-        Config::opt_linger_, Config::trig_mode_, Config::actor_pattern_);
+    const Config config = Config::parse_arg(argc, argv);
+    if (config.help) {
+        std::cout << Config::usage();
+        return 0;
+    }
+    Server server(config);
     server.event_listen();
     server.event_loop();
     return 0;

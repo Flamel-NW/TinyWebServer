@@ -93,17 +93,20 @@ extern "C" ssize_t __wrap_writev(int, const iovec* vectors, int count) {
 }
 
 namespace {
-void test_connection(bool et) {
-    std::ifstream file("root/picture.html", std::ios::binary);
+void test_connection(bool et, bool mapped) {
+    DocumentRoot root("root");
+    std::ifstream file(mapped ? "root/favicon.ico" : "root/picture.html", std::ios::binary);
     check(file.good(), "无法读取测试页面");
     string page((std::istreambuf_iterator<char>(file)), {});
-    const string body = "view=photo";
-    const string headers = form_header("/5", body.size());
+    const string body = mapped ? "" : "view=photo";
+    const string headers = mapped ? "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                                  : form_header("/5", body.size());
+    const string mime = mapped ? "image/x-icon" : "text/html; charset=utf-8";
     for (size_t cut = 0; cut <= body.size(); ++cut) {
         int fd[2];
         check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd) == 0, "socketpair 失败");
         HttpConn conn;
-        conn.init(fd[0], "root", et);
+        conn.init(fd[0], root, et);
         auto feed = [&](const string& part) {
             check(send(fd[1], part.data(), part.size(), 0) == static_cast<ssize_t>(part.size()),
                   "套接字发送失败");
@@ -122,7 +125,7 @@ void test_connection(bool et) {
             action = conn.write();
         check(action == Action::Read && write_calls > 4, "短写或重挂失败");
         check(output == "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(page.size()) +
-                        "\r\nContent-Type: text/html; charset=utf-8\r\nConnection: keep-alive\r\n\r\n" + page,
+                        "\r\nContent-Type: " + mime + "\r\nConnection: keep-alive\r\n\r\n" + page,
               "短写后响应头或正文不一致");
         close(fd[0]);
         close(fd[1]);
@@ -134,8 +137,10 @@ int main(int argc, char** argv) try {
     if (argc == 2 && string(argv[1]) == "parser")
         test_parser();
     else if (argc == 2 && string(argv[1]) == "io") {
-        test_connection(false);
-        test_connection(true);
+        for (bool et : {false, true}) {
+            test_connection(et, false);
+            test_connection(et, true);
+        }
     } else {
         return 1;
     }

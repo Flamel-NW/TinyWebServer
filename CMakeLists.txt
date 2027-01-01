@@ -1,38 +1,31 @@
 cmake_minimum_required(VERSION 3.16)
 
-project (TINY_WEB_SERVER)
+project(TINY_WEB_SERVER LANGUAGES CXX)
 
-set(CMAKE_EXPORT_COMPILE_COMMANDS True)
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
+endif()
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-SET(CMAKE_BUILD_TYPE "Debug")
-
-include_directories(
-    ./cgi-mysql
-    ./config
-    ./http
-    ./lock
-    ./log
-    ./pch
-    ./queue
-    ./server
-    ./thread
-    ./timer
-    ./utils
-)
-
+find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
+pkg_check_modules(MYSQLCLIENT REQUIRED IMPORTED_TARGET mysqlclient)
 pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium>=1.0.15)
 
 add_library(tiny_http STATIC
     ./cgi-mysql/mysql_conn.cc
     ./cgi-mysql/user_store.cc
-    ./config/config.cc
     ./http/http_conn.cc
     ./http/http_request.cc
     ./log/log.cc
 )
 target_compile_features(tiny_http PUBLIC cxx_std_17)
-target_link_libraries(tiny_http PUBLIC mysqlclient pthread PkgConfig::SODIUM)
+target_include_directories(tiny_http PUBLIC cgi-mysql http log PRIVATE queue)
+target_link_libraries(tiny_http PUBLIC PkgConfig::MYSQLCLIENT Threads::Threads PkgConfig::SODIUM)
+
+add_library(tiny_config STATIC config/config.cc)
+target_compile_features(tiny_config PUBLIC cxx_std_17)
+target_include_directories(tiny_config PUBLIC config)
 
 add_executable(TinyWebServer
     main.cc
@@ -41,16 +34,35 @@ add_executable(TinyWebServer
     ./timer/timer.cc
 )
 
-target_link_libraries(TinyWebServer PRIVATE tiny_http)
+target_include_directories(TinyWebServer PRIVATE server thread timer utils)
+target_link_libraries(TinyWebServer PRIVATE tiny_http tiny_config)
+
+# 以受版本控制的页面为准。保留源码目录下两份已有的 root/。
+set(web_root "${CMAKE_CURRENT_SOURCE_DIR}/build/root")
+if(NOT CMAKE_CURRENT_BINARY_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND
+   NOT "${CMAKE_CURRENT_BINARY_DIR}/root" STREQUAL web_root)
+    file(GLOB_RECURSE web_files CONFIGURE_DEPENDS "${web_root}/*")
+    set_property(TARGET TinyWebServer APPEND PROPERTY LINK_DEPENDS "${web_files}")
+    add_custom_command(TARGET TinyWebServer POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory "${web_root}" "$<TARGET_FILE_DIR:TinyWebServer>/root"
+        VERBATIM)
+endif()
 
 add_executable(migrate_users cgi-mysql/migrate_users.cc)
 target_link_libraries(migrate_users PRIVATE tiny_http)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(config_test tests/config_test.cc)
+    target_link_libraries(config_test PRIVATE tiny_config)
+    add_test(NAME config_validation COMMAND config_test)
+    add_test(NAME cli_help COMMAND TinyWebServer --help)
+    set_tests_properties(cli_help PROPERTIES PASS_REGULAR_EXPRESSION "--root" TIMEOUT 5)
+
     add_executable(lifecycle_test tests/lifecycle_test.cc timer/timer.cc)
     target_compile_features(lifecycle_test PRIVATE cxx_std_17)
-    target_link_libraries(lifecycle_test pthread)
+    target_include_directories(lifecycle_test PRIVATE thread timer queue)
+    target_link_libraries(lifecycle_test PRIVATE Threads::Threads)
     add_test(NAME timer_lifecycle COMMAND lifecycle_test timer)
     add_test(NAME thread_pool_shutdown COMMAND lifecycle_test pool)
     add_test(NAME queue_shutdown COMMAND lifecycle_test queue)

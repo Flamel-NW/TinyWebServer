@@ -1,6 +1,6 @@
 #include "user_store.h"
 
-#include <mysql/mysqld_error.h>
+#include <mysqld_error.h>
 #include <sodium.h>
 
 #include <algorithm>

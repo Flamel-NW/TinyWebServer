@@ -1,7 +1,7 @@
 #ifndef MYSQL_CONN_H
 #define MYSQL_CONN_H
 
-#include <mysql/mysql.h>
+#include <mysql.h>
 
 #include <chrono>
 #include <memory>

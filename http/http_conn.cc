@@ -9,6 +9,8 @@
 #include <fcntl.h>
 #include <limits>
 #include <strings.h>
+#include <string_view>
+#include <system_error>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -18,6 +20,8 @@
 using namespace std;
 
 namespace {
+constexpr size_t small_file_limit = 4096;
+
 struct FormPassword {
     string value;
     ~FormPassword() { sodium_memzero(value.data(), value.size()); }
@@ -44,29 +48,30 @@ const char* content_type(const string& path) {
 // 只相对于已打开的目录逐级查找，检查与映射使用同一个文件描述符。
 class Resource {
 public:
-    explicit Resource(const char* root) : fd_(open(root, O_DIRECTORY | O_RDONLY | O_CLOEXEC)) {}
+    Resource() = default;
     ~Resource() { if (fd_ >= 0) close(fd_); }
     Resource(const Resource&) = delete;
     Resource& operator=(const Resource&) = delete;
 
     int fd() const { return fd_; }
 
-    int lookup(const string& path) {
-        if (fd_ < 0)
-            return EIO;
+    int lookup(int root_fd, const string& path) {
         size_t pos = 1; // 跳过起始的 /
         for (;;) {
             const auto slash = path.find('/', pos);
-            const auto part = path.substr(pos, slash - pos);
+            const auto part = string_view(path).substr(pos, slash - pos);
             if (part.empty() || part == "." || part == "..")
                 return EACCES;
             int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
             if (slash != string::npos)
                 flags |= O_DIRECTORY;
-            int next = openat(fd_, part.c_str(), flags);
+            const int parent = fd_ >= 0 ? fd_ : root_fd;
+            const int next = slash == string::npos ? openat(parent, path.c_str() + pos, flags)
+                                                   : openat(parent, string(part).c_str(), flags);
             if (next < 0)
                 return errno;
-            close(fd_);
+            if (fd_ >= 0)
+                close(fd_);
             fd_ = next;
             if (slash == string::npos)
                 return 0;
@@ -75,14 +80,24 @@ public:
     }
 
 private:
-    int fd_;
+    int fd_ = -1;
 };
 }
 
-void HttpConn::init(int sockfd, const char* root_dir, bool trig_mode, UserStore* users) {
+DocumentRoot::DocumentRoot(const string& path)
+    : fd_(open(path.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)) {
+    if (fd_ < 0)
+        throw system_error(errno, generic_category(), "无法打开静态资源目录 " + path);
+}
+
+DocumentRoot::~DocumentRoot() {
+    close(fd_);
+}
+
+void HttpConn::init(int sockfd, const DocumentRoot& root, bool trig_mode, UserStore* users) {
     users_ = users;
     sockfd_ = sockfd;
-    root_dir_ = root_dir;
+    root_fd_ = root.fd();
     trig_mode_ = trig_mode;
 }
 
@@ -168,8 +183,8 @@ HttpConn::Action HttpConn::do_request() {
 }
 
 HttpConn::Action HttpConn::serve_file(const string& path) {
-    Resource file(root_dir_);
-    switch (file.lookup(path)) {
+    Resource file;
+    switch (file.lookup(root_fd_, path)) {
         case 0:
             break;
         case ENOENT:
@@ -194,28 +209,46 @@ HttpConn::Action HttpConn::serve_file(const string& path) {
         return error(500, "Internal Server Error");
 
     const auto size = static_cast<size_t>(info.st_size);
-    if (size > 0) {
+    make_header(200, "OK", content_type(path), size);
+    // 小页面直接读入可复用的响应缓冲区，省去每次请求的 mmap/munmap。
+    if (size <= small_file_limit) {
+        size_t offset = response_.size();
+        response_.resize(offset + size);
+        while (offset < response_.size()) {
+            const auto n = read(file.fd(), response_.data() + offset, response_.size() - offset);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                return error(500, "Internal Server Error");
+            offset += static_cast<size_t>(n);
+        }
+    } else {
         void* addr = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, file.fd(), 0);
         if (addr == MAP_FAILED)
             return error(500, "Internal Server Error");
         file_address_ = addr;
         file_size_ = size;
     }
-    return respond(200, "OK", content_type(path), size);
+    return prepare_write();
 }
 
 HttpConn::Action HttpConn::error(int status, const char* reason) {
     const string text = to_string(status) + " " + reason + "\n";
-    return respond(status, reason, "text/plain; charset=utf-8", text.size(), text);
+    make_header(status, reason, "text/plain; charset=utf-8", text.size());
+    response_.append(text);
+    return prepare_write();
 }
 
-HttpConn::Action HttpConn::respond(int status, const char* reason, const char* type,
-                                   size_t length, const string& text) {
-    response_ = "HTTP/1.1 " + to_string(status) + " " + reason +
-                "\r\nContent-Length: " + to_string(length) +
-                "\r\nContent-Type: " + type +
-                "\r\nConnection: " + (keep_alive_ ? "keep-alive" : "close") + "\r\n\r\n" + text;
+void HttpConn::make_header(int status, const char* reason, const char* type, size_t length) {
+    response_.clear();
+    response_.reserve(160 + (length <= small_file_limit ? length : 0));
+    response_.append("HTTP/1.1 ").append(to_string(status)).append(" ").append(reason);
+    response_.append("\r\nContent-Length: ").append(to_string(length));
+    response_.append("\r\nContent-Type: ").append(type);
+    response_.append("\r\nConnection: ").append(keep_alive_ ? "keep-alive" : "close").append("\r\n\r\n");
+}
 
+HttpConn::Action HttpConn::prepare_write() {
     iv_[0] = {response_.data(), response_.size()};
     iv_[1] = {file_address_, file_size_};
     iv_count_ = file_size_ ? 2 : 1;

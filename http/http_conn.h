@@ -8,6 +8,19 @@
 
 class UserStore;
 
+// 进程只打开一次站点根目录，工作线程通过 openat 相对于该目录查找资源。
+class DocumentRoot {
+public:
+    explicit DocumentRoot(const std::string& path);
+    ~DocumentRoot();
+    DocumentRoot(const DocumentRoot&) = delete;
+    DocumentRoot& operator=(const DocumentRoot&) = delete;
+    int fd() const { return fd_; }
+
+private:
+    int fd_;
+};
+
 class HttpConn {
 public:
     // Process 表示上一次读取已带回下一条请求的数据，不再等待新的可读事件。
@@ -18,7 +31,7 @@ public:
     HttpConn(const HttpConn&) = delete;
     HttpConn& operator=(const HttpConn&) = delete;
 
-    void init(int sockfd, const char* root_dir, bool trig_mode, UserStore* users = nullptr);
+    void init(int sockfd, const DocumentRoot& root, bool trig_mode, UserStore* users = nullptr);
     bool read_once(bool half_closed = false);
     Action process();
     Action write();
@@ -27,13 +40,13 @@ private:
     Action do_request();
     Action serve_file(const std::string& path);
     Action error(int status, const char* reason);
-    Action respond(int status, const char* reason, const char* type,
-                   size_t length, const std::string& text = {});
+    void make_header(int status, const char* reason, const char* type, size_t length);
+    Action prepare_write();
     void unmap();
 
     UserStore* users_ = nullptr;
     int sockfd_ = -1;
-    const char* root_dir_ = nullptr;
+    int root_fd_ = -1; // 借用，生命周期由 Server 保证
     bool trig_mode_ = false;
     bool eof_ = false;
     bool keep_alive_ = false;

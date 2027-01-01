@@ -110,9 +110,20 @@ def check_file_status(binary):
         (root / "private.txt").touch(mode=0o600)
         for name in ("judge.html", "empty.txt"):
             (root / name).chmod(0o644)
-        with server(binary, 0, 0, work) as (_, port):
+        nested = root / "nested"
+        nested.mkdir()
+        for size in (4095, 4096, 4097):
+            path = nested / f"{size}.txt"
+            path.write_bytes(b"x" * size)
+            path.chmod(0o644)
+        with server(binary, 0, 0, work, ("-r", "root")) as (_, port):
             conn = http.client.HTTPConnection(HOST, port, timeout=5)
             try:
+                for size in (4095, 4096, 4097):
+                    conn.request("GET", f"/nested/{size}.txt")
+                    reply = conn.getresponse()
+                    if reply.status != 200 or reply.length != size or reply.read() != b"x" * size:
+                        raise RuntimeError(f"{size} 字节文件响应不完整")
                 conn.request("GET", "/private.txt")
                 reply = conn.getresponse()
                 if reply.status != 403 or not reply.read():
@@ -170,8 +181,15 @@ def main():
                 check_download(port, "xxx.jpg", "image/jpeg")
                 check_download(port, "xxx.mp4", "video/mp4")
             print(f"actor={actor} mode={mode} 长连接、连续请求、半关闭和完整下载通过", flush=True)
+    with tempfile.TemporaryDirectory() as empty:
+        # 工作目录没有 root/，默认资源应随二进制一起部署。
+        with server(binary, 1, 3, empty) as (_, port):
+            check_keep_alive(port)
+        result = subprocess.run([binary, "-r", "missing"], cwd=empty, capture_output=True, timeout=5)
+        if result.returncode != 1 or b"missing" not in result.stderr:
+            raise RuntimeError("无效资源目录未被拒绝")
     check_file_status(binary)
-    print("模式校验、403、空文件和后续请求通过", flush=True)
+    print("独立目录启动、-r、嵌套目录、4096 字节边界、403、空文件通过", flush=True)
     if args.accounts:
         check_accounts(binary)
         print("注册、重启登录、重复注册和错误密码验证通过")

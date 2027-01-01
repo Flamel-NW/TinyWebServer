@@ -13,6 +13,8 @@
 #include <sys/epoll.h>
 #include <unordered_map>
 
+struct Config;
+
 class Server {
 public:
     enum {
@@ -21,9 +23,7 @@ public:
         TIMESLOT = 5
     };
 
-    Server(int port, bool close_log, bool write_log,
-        int conn_pool_size, int thread_pool_size,
-        bool opt_linger, int trig_mode, bool actor_pattern);
+    explicit Server(const Config& config);
     ~Server();
 
     void event_listen();
@@ -61,7 +61,7 @@ private:
     const bool listenfd_trig_mode_;
     const bool connfd_trig_mode_;
     const bool actor_pattern_;
-    std::string root_dir_;
+    DocumentRoot root_;
 
     int listenfd_ = -1;
     int epollfd_ = -1;

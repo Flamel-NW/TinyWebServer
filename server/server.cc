@@ -1,8 +1,9 @@
 #include "server.h"
+#include "config.h"
 #include "log.h"
 #include "utils.h"
 
-#include <climits>
+#include <cerrno>
 #include <netinet/in.h>
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
@@ -20,16 +21,11 @@ void check_system(bool ok, const char* operation) {
 constexpr auto idle_timeout = chrono::seconds(3 * Server::TIMESLOT);
 }
 
-Server::Server(int port, bool close_log, bool write_log,
-    int conn_pool_size, int thread_pool_size,
-    bool opt_linger, int trig_mode, bool actor_pattern)
-    : port_(port), opt_linger_(opt_linger), listenfd_trig_mode_(trig_mode & 2),
-      connfd_trig_mode_(trig_mode & 1), actor_pattern_(actor_pattern),
-      db_pool_(conn_pool_size), users_(db_pool_) {
-    char path[PATH_MAX];
-    check_system(getcwd(path, sizeof(path)) != nullptr, "getcwd");
-    root_dir_ = string(path) + "/root";
-
+Server::Server(const Config& config)
+    : port_(config.port), opt_linger_(config.opt_linger),
+      listenfd_trig_mode_(config.trig_mode & 2), connfd_trig_mode_(config.trig_mode & 1),
+      actor_pattern_(config.actor_pattern), root_(config.root_dir),
+      db_pool_(config.conn_pool_size), users_(db_pool_) {
     // 在创建任何线程之前屏蔽停机信号，统一交给 epoll 处理。
     sigset_t mask;
     sigemptyset(&mask);
@@ -42,10 +38,11 @@ Server::Server(int port, bool close_log, bool write_log,
     signal_fd_ = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
     check_system(signal_fd_ >= 0, "signalfd");
 
-    if (!Log::get_instance()->init("./ServerLog", close_log, 2000, 800000, write_log ? 800 : 0))
+    if (!Log::get_instance()->init("./ServerLog", config.close_log, 2000, 800000,
+                                   config.write_log ? 800 : 0))
         throw runtime_error("Cannot initialize server log");
 
-    thread_pool_.reset(new ThreadPool(thread_pool_size));
+    thread_pool_ = make_unique<ThreadPool>(config.thread_pool_size);
 }
 
 Server::~Server() {
@@ -154,7 +151,7 @@ void Server::accept_client_data() {
             uint64_t id = next_id_++;
             Connection& conn = connections_[id];
             conn.fd = fd;
-            conn.http.init(fd, root_dir_.c_str(), connfd_trig_mode_, &users_);
+            conn.http.init(fd, root_, connfd_trig_mode_, &users_);
             conn.timer.id = id;
             conn.timer.expire = TimerUtil::Clock::now() + idle_timeout;
             timers_.add_timer(&conn.timer);
@@ -225,8 +222,12 @@ void Server::submit(uint64_t id, HttpConn::Action operation, bool half_closed) {
         try {
             if (operation == HttpConn::Action::Write)
                 action = http->write();
-            else if (operation == HttpConn::Action::Process || http->read_once(half_closed))
+            else if (operation == HttpConn::Action::Process || http->read_once(half_closed)) {
                 action = http->process();
+                // Reactor 在本次任务内尝试写出，只有暂不可写时才等待 EPOLLOUT。
+                if (actor_pattern_ && action == HttpConn::Action::Write)
+                    action = http->write();
+            }
         } catch (const exception& error) {
             LOG_ERROR("Request failed: %s", error.what());
         }
@@ -263,8 +264,13 @@ void Server::handle_completions() {
         auto it = connections_.find(result.id);
         if (it == connections_.end() || !it->second.pending)
             continue;
-        it->second.pending = false;
-        apply_result(result.id, result.action);
+        auto& conn = it->second;
+        conn.pending = false;
+        auto action = result.action;
+        // Proactor 的首次非阻塞写仍由事件循环执行。
+        if (!actor_pattern_ && !conn.closing && action == HttpConn::Action::Write)
+            action = conn.http.write();
+        apply_result(result.id, action);
     }
 }
 
