@@ -152,18 +152,23 @@ pub fn run(config: Config, queue_capacity: usize) -> Result<(), Box<dyn std::err
         let wake = wake.clone();
         let completed = completed.clone();
         let reactor = config.reactor;
-        ThreadPool::with_handler(config.threads, queue_capacity, move |task: Task| {
-            let result = task.run(&app, reactor);
-            let first = {
-                let mut ready = completed.lock().unwrap();
-                ready.push(result);
-                ready.len() == 1
-            };
-            // 同一批完成结果只唤醒一次。系统调用期间不持有队列锁。
-            if first {
-                while wake.write(1) == Err(Errno::EINTR) {}
-            }
-        })?
+        ThreadPool::build(
+            config.threads,
+            queue_capacity,
+            reactor,
+            move |task: Task| {
+                let result = task.run(&app, reactor);
+                let first = {
+                    let mut ready = completed.lock().unwrap();
+                    ready.push(result);
+                    ready.len() == 1
+                };
+                // 同一批完成结果只唤醒一次。系统调用期间不持有队列锁。
+                if first {
+                    while wake.write(1) == Err(Errno::EINTR) {}
+                }
+            },
+        )?
     };
     let mut server = Server {
         config,
@@ -188,6 +193,7 @@ pub fn run(config: Config, queue_capacity: usize) -> Result<(), Box<dyn std::err
 impl Drop for Server {
     fn drop(&mut self) {
         self.listener.take();
+        self.workers.cancel_pending();
         for slot in self.clients.slots.values() {
             if let State::Pending(phase) = &slot.state {
                 *phase.lock().unwrap() = Phase::Cancelled;
