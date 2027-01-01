@@ -1,81 +1,83 @@
 #ifndef SERVER_H
 #define SERVER_H
 
-#include "pch.h"
-
-#include "timer.h"
 #include "http_conn.h"
 #include "thread_pool.h"
+#include "timer.h"
+#include "user_store.h"
 
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <signal.h>
+#include <sys/epoll.h>
+#include <unordered_map>
 
-class Server
-{
+class Server {
 public:
     enum {
-        MAX_FD = 65536,             //最大文件描述符
-        MAX_EVENT_NUMBER = 10000,   //最大事件数
-        TIMESLOT = 5                //最小超时单位
+        MAX_FD = 65536,
+        MAX_EVENT_NUMBER = 10000,
+        TIMESLOT = 5
     };
 
-    Server(int port, bool close_log, bool write_log, 
+    Server(int port, bool close_log, bool write_log,
         int conn_pool_size, int thread_pool_size,
-        std::string username, std::string password, std::string db_name,
         bool opt_linger, int trig_mode, bool actor_pattern);
     ~Server();
 
     void event_listen();
     void event_loop();
 
-    void init_timer(int connfd, struct sockaddr_in client_address);
-    void delay_timer(TimerUtil* timer);
-    void close_conn(TimerUtil* timer, int sockfd);
+private:
+    enum : uint64_t { LISTENER, STOP_SIGNAL, COMPLETIONS, FIRST_CLIENT };
 
-    bool accept_client_data();
-    bool recv_signal(bool& timeout, bool& stop_server);
-    
-    void read_actor(int sockfd);
-    void write_actor(int sockfd);
+    // 事件循环独占连接表。任务在途时只有工作线程访问 http。
+    struct Connection {
+        int fd;
+        HttpConn http;
+        TimerUtil timer;
+        bool pending = false;
+        bool closing = false;
+    };
 
+    struct Completion {
+        uint64_t id;
+        HttpConn::Action action;
+    };
 
-public:
-    void init_thread_pool();
-    void init_conn_pool();
-    void init_log();
-    void init_trig_mode();
+    void accept_client_data();
+    void dispatch(uint64_t id, uint32_t events);
+    void submit(uint64_t id, HttpConn::Action operation, bool half_closed = false);
+    void post_completion(Completion result);
+    void handle_completions();
+    void apply_result(uint64_t id, HttpConn::Action action);
+    void close_conn(uint64_t id);
+    void delay_timer(TimerUtil& timer);
+    uint32_t client_events(uint32_t events) const;
 
-    //基础
-    int port_;
+    const int port_;
+    const bool opt_linger_;
+    const bool listenfd_trig_mode_;
+    const bool connfd_trig_mode_;
+    const bool actor_pattern_;
     std::string root_dir_;
-    bool close_log_;
-    bool write_log_;
 
-    int pipefd_[2];
-    int epollfd_;
-    HttpConn* users_;
-
-    //数据库连接池相关
-    ConnPool* conn_pool_;
-    int conn_pool_size_;
-    std::string username_;  // 登陆数据库用户名
-    std::string password_;  // 登陆数据库密码
-    std::string db_name_;   // 使用数据库名
-
-    //线程池相关
-    ThreadPool<HttpConn>* thread_pool_;
-    int thread_pool_size_;
-
-    //epoll_event相关
+    int listenfd_ = -1;
+    int epollfd_ = -1;
+    int signal_fd_ = -1;
+    int completion_fd_ = -1;
+    sigset_t old_mask_;
     epoll_event events_[MAX_EVENT_NUMBER];
 
-    int listenfd_;
-    bool opt_linger_;
-    int trig_mode_;
-    bool listenfd_trig_mode_;
-    bool connfd_trig_mode_;
-    bool actor_pattern_;
-
-    //定时器相关
-    ClientData* users_timer_;
+    uint64_t next_id_ = FIRST_CLIENT;
+    std::unordered_map<uint64_t, Connection> connections_;
+    TimerList timers_;
+    std::mutex completion_mutex_;
+    std::deque<Completion> completions_;
+    ConnPool db_pool_;
+    UserStore users_;
+    std::unique_ptr<ThreadPool> thread_pool_;
 };
 
 #endif

@@ -41,7 +41,7 @@ public:
     }
     // 异步写日志公有方法，调用私有方法async_write_log
     static void* flush_log_thread(void* args) {
-        return Log::get_instance()->async_write_log();
+        return static_cast<Log*>(args)->async_write_log();
     }
 
     // 可选择的参数有日志文件，日志缓冲区大小，最大行数以及最长日志条队列
@@ -62,17 +62,18 @@ private:
     // 异步写日志方法
     void* async_write_log();
 
-    FILE* fp_;                              // 打开log的文件指针
+    FILE* fp_ = nullptr;                    // 打开log的文件指针
     char dir_[128];                         // 路径名
     char filename_[128];                    // log文件名
     int max_lines_;                         // 日志最大行数        
-    char* buf_;                             // 日志缓冲区，要输出的内容
+    char* buf_ = nullptr;                   // 日志缓冲区，要输出的内容
     int buf_size_;                          // 日志缓冲区大小
     long long count_;                       // 日志行数记录
     int date_;                              // 按天分文件，记录当前时间是哪一天
 
-    bool isasync_;                          // 是否同步标志位
-    BlockingQueue<std::string>* log_queue_; // 阻塞队列
+    pthread_t writer_;
+    bool isasync_ = false;                  // 是否启用异步日志
+    BlockingQueue<std::string>* log_queue_ = nullptr; // 阻塞队列
     Mutex mutex_;                           // 互斥锁
     bool close_log_;                         // 关闭日志
 };

@@ -19,6 +19,9 @@ public:
         }
     }
 
+    Sem(const Sem&) = delete;
+    Sem& operator=(const Sem&) = delete;
+
     ~Sem() {
         sem_destroy(&sem_);
     }
@@ -43,6 +46,9 @@ public:
             exit(EXIT_FAILURE);
         }
     }
+
+    Mutex(const Mutex&) = delete;
+    Mutex& operator=(const Mutex&) = delete;
 
     ~Mutex() {
         pthread_mutex_destroy(&mutex_);
@@ -72,6 +78,9 @@ public:
             exit(EXIT_FAILURE);
         }
     }
+
+    Cond(const Cond&) = delete;
+    Cond& operator=(const Cond&) = delete;
 
     ~Cond() {
         pthread_cond_destroy(&cond_);

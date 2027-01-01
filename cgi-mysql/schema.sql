@@ -1,0 +1,4 @@
+CREATE TABLE `user` (
+    username VARBINARY(100) NOT NULL PRIMARY KEY,
+    password_hash VARCHAR(255) CHARACTER SET ascii NOT NULL
+) ENGINE=InnoDB;

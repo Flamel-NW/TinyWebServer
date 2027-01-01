@@ -1,4 +1,17 @@
 #include "config.h"
+#include <charconv>
+#include <stdexcept>
+
+namespace {
+int pool_size(const char* value, const char* option) {
+    const auto end = value + strlen(value);
+    int size = 0;
+    const auto parsed = std::from_chars(value, end, size);
+    if (parsed.ec != std::errc() || parsed.ptr != end || size <= 0)
+        throw std::invalid_argument(std::string(option) + " 参数必须是正整数");
+    return size;
+}
+}
 
 
 // 端口号，默认81
@@ -29,10 +42,16 @@ void Config::parse_arg(int argc, char* argv[]) {
     while ((opt = getopt(argc, argv, str)) != -1) {
         if (opt == 'p') port_ = atoi(optarg);
         if (opt == 'w') write_log_ = atoi(optarg);
-        if (opt == 'm') trig_mode_ = atoi(optarg);
+        if (opt == 'm') {
+            if (optarg[0] < '0' || optarg[0] > '3' || optarg[1] != '\0')
+                throw std::invalid_argument("-m 参数必须是 0、1、2 或 3");
+            trig_mode_ = optarg[0] - '0';
+        }
+        if (opt == '?')
+            throw std::invalid_argument("未知选项或缺少参数");
         if (opt == 'o') opt_linger_ = atoi(optarg);
-        if (opt == 'c') conn_pool_size_ = atoi(optarg);
-        if (opt == 't') thread_pool_size_ = atoi(optarg);
+        if (opt == 'c') conn_pool_size_ = pool_size(optarg, "-c");
+        if (opt == 't') thread_pool_size_ = pool_size(optarg, "-t");
         if (opt == 'l') close_log_ = atoi(optarg);
         if (opt == 'a') actor_pattern_ = atoi(optarg);
     }

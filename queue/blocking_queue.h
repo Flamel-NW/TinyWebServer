@@ -14,7 +14,7 @@ class BlockingQueue {
 public:
     // 初始化私有成员
     BlockingQueue(int max_size = 1000) 
-        : max_size_(max_size), size_(0), front_(-1), back_(-1) {
+        : size_(0), max_size_(max_size), front_(-1), back_(-1) {
         if (max_size <= 0) {
             STDERR_FUNC_LINE();
             exit(EXIT_FAILURE);
@@ -27,6 +27,14 @@ public:
         mutex_.lock();
         if (array_ != nullptr)
             delete[] array_;
+        mutex_.unlock();
+    }
+
+    // 停止接收新元素，消费者取完现有元素后退出。
+    void close() {
+        mutex_.lock();
+        closed_ = true;
+        cond_.broadcast();
         mutex_.unlock();
     }
 
@@ -106,8 +114,7 @@ public:
      */
     bool push(const T& item) {
         mutex_.lock();
-        if (size_ >= max_size_) {
-            cond_.broadcast();
+        if (closed_ || size_ >= max_size_) {
             mutex_.unlock();
             return false;
         }
@@ -125,7 +132,7 @@ public:
     bool pop(T& item) {
         mutex_.lock();
         // 多个消费者的时候，这里要是用while而不是if
-        while (size_ <= 0) {
+        while (!closed_ && size_ <= 0) {
             // 当重新抢到互斥锁，Cond::wait返回为0
             if (!cond_.wait(mutex_.get())) {
                 mutex_.unlock();
@@ -133,6 +140,10 @@ public:
             }
         }
         
+        if (size_ == 0) {
+            mutex_.unlock();
+            return false;
+        }
         // 取出循环队列首的元素
         front_ = (front_ + 1) % max_size_;
         item = array_[front_];
@@ -156,7 +167,7 @@ public:
         struct timeval now = { 0, 0 };
         gettimeofday(&now, nullptr);
         mutex_.lock();
-        if (size_ <= 0) {
+        if (!closed_ && size_ <= 0) {
             t.tv_sec = now.tv_sec + timeout / 1000;
             t.tv_nsec = (timeout % 1000) * 1000;
             if (!cond_.timewait(mutex_.get(), t)) {
@@ -185,6 +196,7 @@ private:
     int max_size_;
     int front_;
     int back_;
+    bool closed_ = false;
 };
 
 #endif

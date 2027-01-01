@@ -1,358 +1,281 @@
 #include "server.h"
-#include "http_conn.h"
-#include "pch.h"
-#include <mysql/my_command.h>
+#include "log.h"
+#include "utils.h"
 
+#include <climits>
+#include <sys/eventfd.h>
+#include <sys/signalfd.h>
+#include <system_error>
 
 using namespace std;
 
-Server::Server(int port, bool close_log, bool write_log, 
+namespace {
+void check_system(bool ok, const char* operation) {
+    if (!ok)
+        throw system_error(errno, generic_category(), operation);
+}
+
+constexpr auto idle_timeout = chrono::seconds(3 * Server::TIMESLOT);
+}
+
+Server::Server(int port, bool close_log, bool write_log,
     int conn_pool_size, int thread_pool_size,
-    string username, string password, string db_name,
     bool opt_linger, int trig_mode, bool actor_pattern)
-        : port_(port), close_log_(close_log), write_log_(write_log),
-        conn_pool_size_(conn_pool_size), thread_pool_size_(thread_pool_size),
-        username_(username), password_(password), db_name_(db_name),
-        opt_linger_(opt_linger), trig_mode_(trig_mode), actor_pattern_(actor_pattern) {
-    // http_conn类对象
-    users_ = new HttpConn[MAX_FD];
+    : port_(port), opt_linger_(opt_linger), listenfd_trig_mode_(trig_mode & 2),
+      connfd_trig_mode_(trig_mode & 1), actor_pattern_(actor_pattern),
+      db_pool_(conn_pool_size), users_(db_pool_) {
+    char path[PATH_MAX];
+    check_system(getcwd(path, sizeof(path)) != nullptr, "getcwd");
+    root_dir_ = string(path) + "/root";
 
-    // root文件夹路径
-    char server_path[200];
-    getcwd(server_path, 200);
-    root_dir_ = string(server_path) + "/root";
+    // 在创建任何线程之前屏蔽停机信号，统一交给 epoll 处理。
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGINT);
+    int err = pthread_sigmask(SIG_BLOCK, &mask, &old_mask_);
+    if (err)
+        throw system_error(err, generic_category(), "pthread_sigmask");
+    signal(SIGPIPE, SIG_IGN);
+    signal_fd_ = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    check_system(signal_fd_ >= 0, "signalfd");
 
-    // 定时器
-    users_timer_ = new ClientData[MAX_FD];
+    if (!close_log && !Log::get_instance()->init("./ServerLog", close_log, 2000, 800000,
+                                                 write_log ? 800 : 0))
+        throw runtime_error("Cannot open server log");
 
-    // 日志
-    init_log();
-
-    // 数据库连接池
-    init_conn_pool();
-
-    // 线程池
-    init_thread_pool();
-
-    // 触发模式
-    init_trig_mode();
+    thread_pool_.reset(new ThreadPool(thread_pool_size));
 }
 
 Server::~Server() {
-    close(epollfd_);
-    close(listenfd_);
-    close(pipefd_[1]);
-    close(pipefd_[0]);
-    delete[] users_;
-    delete[] users_timer_;
-    delete thread_pool_;
-}
-
-void Server::init_conn_pool() {
-    // 初始化数据库连接池
-    conn_pool_ = ConnPool::get_instance();
-    conn_pool_->init("localhost", username_, password_, db_name_, 3306, conn_pool_size_, close_log_);
-
-    // 初始化数据库读取表
-    users_->init_mysql_result(conn_pool_);
-}
-
-// 初始化线程池
-void Server::init_thread_pool() {
-    thread_pool_ = new ThreadPool<HttpConn>(conn_pool_, actor_pattern_, thread_pool_size_);
-}
-
-// 初始化日志
-void Server::init_log() {
-    if (!close_log_) {
-        if (write_log_)
-            Log::get_instance()->init("./ServerLog", close_log_, 2000, 800000, 800);
-        else
-            Log::get_instance()->init("./ServerLog", close_log_, 2000, 800000, 0);
-    }
-}
-
-// 初始化触发模式
-void Server::init_trig_mode() {
-    // LT + LT
-    if (trig_mode_ == 0) {
-        listenfd_trig_mode_ = false;
-        connfd_trig_mode_ = false;
-    // LT + ET
-    } else if (trig_mode_ == 1) {
-        listenfd_trig_mode_ = false;
-        connfd_trig_mode_ = true;
-    // ET + LT
-    } else if (trig_mode_ == 2) {
-        listenfd_trig_mode_ = true;
-        connfd_trig_mode_ = false;
-    // ET + ET
-    } else if (trig_mode_ == 3) {
-        listenfd_trig_mode_ = true;
-        connfd_trig_mode_ = true;
-    }
-}
-
-void Server::event_listen()
-{
-    // 网络编程基础步骤
-    listenfd_ = socket(PF_INET, SOCK_STREAM, 0);
-    if (listenfd_ < 0) {
-        STDERR_FUNC_LINE();
-        exit(EXIT_FAILURE);
+    if (listenfd_ >= 0)
+        close(listenfd_);
+    // 工作线程最后一次投递完成结果前，连接、完成队列和 eventfd 均须有效。
+    db_pool_.shutdown();
+    thread_pool_->shutdown();
+    while (!connections_.empty()) {
+        auto it = connections_.begin();
+        it->second.pending = false; // 所有任务已结束，丢弃未消费的结果。
+        close_conn(it->first);
     }
 
-    // 优雅关闭连接
-    struct linger tmp = { opt_linger_, 1 };
-    setsockopt(listenfd_, SOL_SOCKET, SO_LINGER, &tmp, sizeof(tmp));
+    if (completion_fd_ >= 0)
+        close(completion_fd_);
+    if (epollfd_ >= 0)
+        close(epollfd_);
+    close(signal_fd_);
+    pthread_sigmask(SIG_SETMASK, &old_mask_, nullptr);
+}
 
-    int ret = 0;
-    struct sockaddr_in address;
-    bzero(&address, sizeof(address));
+void Server::event_listen() {
+    listenfd_ = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    check_system(listenfd_ >= 0, "socket");
+    struct linger linger_opt = {opt_linger_, 1};
+    setsockopt(listenfd_, SOL_SOCKET, SO_LINGER, &linger_opt, sizeof(linger_opt));
+    int reuse = 1;
+    setsockopt(listenfd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons(port_);
+    check_system(bind(listenfd_, (sockaddr*)&address, sizeof(address)) == 0, "bind");
+    check_system(listen(listenfd_, SOMAXCONN) == 0, "listen");
 
-    int flag = 1;
-    setsockopt(listenfd_, SOL_SOCKET, SO_REUSEADDR, &flag, sizeof(flag));
-    ret = bind(listenfd_, (struct sockaddr*) &address, sizeof(address));
-    if (ret < 0) {
-        STDERR_FUNC_LINE();
-        exit(EXIT_FAILURE);
-    }
-    ret = listen(listenfd_, 5);
-    if (ret < 0) {
-        STDERR_FUNC_LINE();
-        exit(EXIT_FAILURE);
-    }
-
-    Utils::timeslot_ = TIMESLOT;
-
-    // epoll创建内核事件表
-    epoll_event events_[MAX_EVENT_NUMBER];
-    epollfd_ = epoll_create(5);
-    if (epollfd_ == -1) {
-        STDERR_FUNC_LINE();
-        exit(EXIT_FAILURE);
-    }
-
-    Utils::add_fd(epollfd_, listenfd_, false, listenfd_trig_mode_);
-    HttpConn::epollfd_ = epollfd_;
-
-    ret = socketpair(PF_UNIX, SOCK_STREAM, 0, pipefd_);
-    if (ret == -1) {
-        STDERR_FUNC_LINE();
-        exit(EXIT_FAILURE);
-    }
-    Utils::set_nonblock(pipefd_[1]);
-    Utils::add_fd(epollfd_, pipefd_[0], false, 0);
-
-    Utils::add_sig(SIGPIPE, SIG_IGN);
-    Utils::add_sig(SIGALRM, Utils::sig_handler, false);
-    Utils::add_sig(SIGTERM, Utils::sig_handler, false);
-
-    alarm(TIMESLOT);
-
-    // 工具类,信号和描述符基础操作
-    Utils::pipefd_ = pipefd_;
-    Utils::epollfd_ = epollfd_;
+    epollfd_ = epoll_create1(EPOLL_CLOEXEC);
+    check_system(epollfd_ >= 0, "epoll_create1");
+    completion_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    check_system(completion_fd_ >= 0, "eventfd");
+    uint32_t events = EPOLLIN;
+    if (listenfd_trig_mode_)
+        events |= EPOLLET;
+    check_system(Utils::add_fd(epollfd_, listenfd_, LISTENER, events), "epoll listener");
+    check_system(Utils::add_fd(epollfd_, signal_fd_, STOP_SIGNAL, EPOLLIN), "epoll signalfd");
+    check_system(Utils::add_fd(epollfd_, completion_fd_, COMPLETIONS, EPOLLIN), "epoll eventfd");
 }
 
-void Server::event_loop()
-{
-    bool timeout = false;
-    bool stop_server = false;
+void Server::event_loop() {
+    for (;;) {
+        int timeout = timers_.wait_ms(TimerUtil::Clock::now());
+        int number = epoll_wait(epollfd_, events_, MAX_EVENT_NUMBER, timeout);
+        if (number < 0 && errno == EINTR)
+            continue;
+        check_system(number >= 0, "epoll_wait");
 
-    while (!stop_server) {
-        int number = epoll_wait(epollfd_, events_, MAX_EVENT_NUMBER, -1);
-        if (number < 0 && errno != EINTR) {
-            LOG_ERROR("Epoll failure!");
-            break;
-        }
-
-        for (int i = 0; i < number; i++) {
-            int sockfd = events_[i].data.fd;
-
-            // 处理新到的客户连接
-            if (sockfd == listenfd_) {
-                if (!accept_client_data())
-                    continue;
-
-            // 服务器端关闭连接，移除对应的定时器
-            } else if (events_[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
-                TimerUtil* timer = users_timer_[sockfd].timer;
-                close_conn(timer, sockfd);
-
-            // 处理信号  
-            } else if ((sockfd == pipefd_[0]) && (events_[i].events & EPOLLIN)) {
-                if (!recv_signal(timeout, stop_server))
-                    LOG_ERROR("Receive signal failure!");
-
-            // 处理客户连接上接收到的数据
-            } else if (events_[i].events & EPOLLIN) {
-                read_actor(sockfd);
-
-            } else if (events_[i].events & EPOLLOUT) {
-                write_actor(sockfd);
+        for (int i = 0; i < number; ++i) {
+            uint64_t id = events_[i].data.u64;
+            if (id == STOP_SIGNAL) {
+                signalfd_siginfo info;
+                while (read(signal_fd_, &info, sizeof(info)) > 0) {}
+                return;
             }
+            if (id == LISTENER)
+                accept_client_data();
+            else if (id == COMPLETIONS)
+                handle_completions();
+            else
+                dispatch(id, events_[i].events);
         }
 
-        if (timeout) {
-            Utils::timer_handler();
-            LOG_INFO("Timer tick.");
-            timeout = false;
-        }
+        auto now = TimerUtil::Clock::now();
+        while (auto* timer = timers_.pop_expired(now))
+            close_conn(timer->id);
     }
 }
 
-void Server::init_timer(int connfd, struct sockaddr_in client_address) {
-    users_[connfd].init(connfd, client_address, root_dir_.c_str(), connfd_trig_mode_, close_log_, username_, password_, db_name_);
-
-    // 初始化client_data数据
-    // 创建定时器，设置回调函数和超时时间，绑定用户数据，将定时器添加到链表中
-    users_timer_[connfd].address = client_address;
-    users_timer_[connfd].sockfd = connfd;
-    TimerUtil* timer = new TimerUtil;
-    timer->user_data = &users_timer_[connfd];
-    timer->callback = Utils::cb_func;
-    time_t cur = time(nullptr);
-    timer->expire = cur + 3 * TIMESLOT;
-    users_timer_[connfd].timer = timer;
-    Utils::timer_list_.add_timer(timer);
+uint32_t Server::client_events(uint32_t events) const {
+    if (connfd_trig_mode_)
+        events |= EPOLLET;
+    // 对端关闭发送方向后仍可接收响应。写阶段只等待可写，避免反复收到 RDHUP。
+    if (events & EPOLLIN)
+        events |= EPOLLRDHUP;
+    return events | EPOLLONESHOT;
 }
 
-// 若有数据传输，则将定时器往后延迟3个单位
-// 并对新的定时器在链表上的位置进行调整
-void Server::delay_timer(TimerUtil* timer) {
-    time_t cur = time(nullptr);
-    timer->expire = cur + 3 * TIMESLOT;
-    Utils::timer_list_.modify_timer(timer);
-
-    LOG_INFO("Delay timer once.");
-}
-
-// 服务器端关闭连接，移除对应的定时器
-void Server::close_conn(TimerUtil* timer, int sockfd) {
-    timer->callback(&users_timer_[sockfd]);
-    if (timer)
-        Utils::timer_list_.del_timer(timer);
-
-    LOG_INFO("Close fd %d.", users_timer_[sockfd].sockfd);
-}
-
-bool Server::accept_client_data() {
-    struct sockaddr_in client_address;
-    socklen_t client_addrlength = sizeof(client_address);
-
-    if (!listenfd_trig_mode_) {
-        int connfd = accept(listenfd_, (struct sockaddr*) &client_address, &client_addrlength);
-        if (connfd < 0) {
-            LOG_ERROR("Accept error: errno is: %d!", errno);
-            return false;
+void Server::accept_client_data() {
+    for (;;) {
+        int fd = accept4(listenfd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED)
+                continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                LOG_ERROR("Accept error: errno is %d", errno);
+            return;
         }
-        if (HttpConn::user_count_ >= MAX_FD) {
-            Utils::show_error(connfd, "Internal server busy!");
-            LOG_ERROR("Internal server busy!");
-            return false;
-        }
-        init_timer(connfd, client_address);
-    } else {
-        while (true) {
-            int connfd = accept(listenfd_, (struct sockaddr*) &client_address, &client_addrlength);
-            if (connfd < 0) {
-                LOG_ERROR("Accept error: errno is: %d!", errno);
-                break;
-            }
-            if (HttpConn::user_count_ >= MAX_FD) {
-                Utils::show_error(connfd, "Internal server busy!");
-                LOG_ERROR("Internal server busy!");
-                break;
-            }
-            init_timer(connfd, client_address);
-        }
-        return false;
-    }
-    return true;
-}
 
-bool Server::recv_signal(bool &timeout, bool &stop_server) {
-    int ret = 0;
-    char signals[1024];
-    ret = recv(pipefd_[0], signals, sizeof(signals), 0);
-    if (ret == -1 || ret == 0) {
-        return false;
-    }
-
-    for (int i = 0; i < ret; i++) {
-        if (signals[i] == SIGALRM) 
-            timeout = true;
-        if (signals[i] == SIGTERM) 
-            stop_server = true;
-    }
-
-    return true;
-}
-
-void Server::read_actor(int sockfd) {
-    TimerUtil* timer = users_timer_[sockfd].timer;
-
-    // reactor
-    if (actor_pattern_) {
-        if (timer) 
-            delay_timer(timer);
-        // 若监测到读事件，将该事件放入请求队列
-        thread_pool_->append(&users_[sockfd], false);
-        while (true) {
-            if (users_[sockfd].improve_) {
-                if (users_[sockfd].timer_flag_) {
-                    close_conn(timer, sockfd);
-                    users_[sockfd].timer_flag_ = false;
-                }
-                users_[sockfd].improve_ = false;
-                break;
-            }
-        }
-    // proactor
-    } else {
-        if (users_[sockfd].read_once()) {
-            LOG_INFO("Deal with the client(%s).", inet_ntoa(users_[sockfd].get_address()->sin_addr));
-            // 若监测到读事件，将该事件放入请求队列
-            thread_pool_->append(&users_[sockfd]);
-            if (timer) 
-                delay_timer(timer);
+        // 每次接入分配新编号，避免旧的 epoll 事件或任务命中复用的 fd。
+        if (connections_.size() >= MAX_FD) {
+            Utils::send_busy(fd);
+            close(fd);
         } else {
-            close_conn(timer, sockfd);
+            uint64_t id = next_id_++;
+            Connection& conn = connections_[id];
+            conn.fd = fd;
+            conn.http.init(fd, root_dir_.c_str(), connfd_trig_mode_, &users_);
+            conn.timer.id = id;
+            conn.timer.expire = TimerUtil::Clock::now() + idle_timeout;
+            timers_.add_timer(&conn.timer);
+            if (!Utils::add_fd(epollfd_, fd, id, client_events(EPOLLIN)))
+                close_conn(id);
         }
+        if (!listenfd_trig_mode_)
+            return;
     }
 }
 
-void Server::write_actor(int sockfd) {
-    TimerUtil* timer = users_timer_[sockfd].timer;
+void Server::delay_timer(TimerUtil& timer) {
+    timer.expire = TimerUtil::Clock::now() + idle_timeout;
+    timers_.modify_timer(&timer);
+}
 
-    // reactor
-    if (actor_pattern_) {
-        if (timer) 
-            delay_timer(timer);
-        // 若监测到写事件，将该事件放入请求队列
-        thread_pool_->append(&users_[sockfd], true);
-        while (true) {
-            if (users_[sockfd].improve_) {
-                if (users_[sockfd].timer_flag_) {
-                    close_conn(timer, sockfd);
-                    users_[sockfd].timer_flag_ = false;
-                }
-                users_[sockfd].improve_ = false;
-                break;
-            }
-        }
-    // proactor
-    } else {
-        if (users_[sockfd].write()) {
-            LOG_INFO("Send data to the client(%s).", inet_ntoa(users_[sockfd].get_address()->sin_addr));
-            if (timer) 
-                delay_timer(timer);
-        } else {
-            close_conn(timer, sockfd);
-        }
+void Server::close_conn(uint64_t id) {
+    auto it = connections_.find(id);
+    if (it == connections_.end())
+        return;
+    Connection& conn = it->second;
+    if (!conn.closing) {
+        conn.closing = true;
+        epoll_ctl(epollfd_, EPOLL_CTL_DEL, conn.fd, nullptr);
+        timers_.del_timer(&conn.timer);
+        if (conn.pending)
+            shutdown(conn.fd, SHUT_RDWR);
     }
+
+    // 在途任务仍可能读写 fd 和映射，收到完成结果后才能销毁连接。
+    if (!conn.pending) {
+        close(conn.fd);
+        connections_.erase(it);
+    }
+}
+
+void Server::dispatch(uint64_t id, uint32_t events) {
+    auto it = connections_.find(id);
+    if (it == connections_.end() || it->second.closing || it->second.pending)
+        return;
+    Connection& conn = it->second;
+    if (events & (EPOLLERR | EPOLLHUP)) {
+        close_conn(id);
+        return;
+    }
+
+    delay_timer(conn.timer);
+    const bool writing = events & EPOLLOUT;
+    const bool half_closed = events & EPOLLRDHUP;
+    // Proactor 在事件循环读写，Reactor 将非阻塞 I/O 一并交给工作线程。
+    if (actor_pattern_) {
+        submit(id, writing ? HttpConn::Action::Write : HttpConn::Action::Read, half_closed);
+    } else if (writing) {
+        apply_result(id, conn.http.write());
+    } else if (conn.http.read_once(half_closed)) {
+        submit(id, HttpConn::Action::Process);
+    } else {
+        close_conn(id);
+    }
+}
+
+void Server::submit(uint64_t id, HttpConn::Action operation, bool half_closed) {
+    Connection& conn = connections_.at(id);
+    HttpConn* http = &conn.http;
+    conn.pending = true;
+    bool accepted = thread_pool_->append([this, id, http, operation, half_closed] {
+        HttpConn::Action action = HttpConn::Action::Close;
+        try {
+            if (operation == HttpConn::Action::Write)
+                action = http->write();
+            else if (operation == HttpConn::Action::Process || http->read_once(half_closed))
+                action = http->process();
+        } catch (const exception& error) {
+            LOG_ERROR("Request failed: %s", error.what());
+        }
+        post_completion({id, action});
+    });
+    if (!accepted) {
+        conn.pending = false;
+        if (operation != HttpConn::Action::Write)
+            Utils::send_busy(conn.fd);
+        close_conn(id);
+    }
+}
+
+void Server::post_completion(Completion result) {
+    {
+        lock_guard<mutex> lock(completion_mutex_);
+        completions_.push_back(result);
+        if (completions_.size() > 1)
+            return; // 同一批结果只需唤醒一次
+    }
+    // eventfd 只负责唤醒；结果及连接状态的可见性由互斥锁保证。
+    while (eventfd_write(completion_fd_, 1) < 0 && errno == EINTR) {}
+}
+
+void Server::handle_completions() {
+    eventfd_t count;
+    while (eventfd_read(completion_fd_, &count) < 0 && errno == EINTR) {}
+    deque<Completion> ready;
+    {
+        lock_guard<mutex> lock(completion_mutex_);
+        ready.swap(completions_);
+    }
+    for (const auto& result : ready) {
+        auto it = connections_.find(result.id);
+        if (it == connections_.end() || !it->second.pending)
+            continue;
+        it->second.pending = false;
+        apply_result(result.id, result.action);
+    }
+}
+
+void Server::apply_result(uint64_t id, HttpConn::Action action) {
+    Connection& conn = connections_.at(id);
+    if (conn.closing || action == HttpConn::Action::Close) {
+        close_conn(id);
+        return;
+    }
+    if (action == HttpConn::Action::Process) {
+        submit(id, action);
+        return;
+    }
+    uint32_t event = action == HttpConn::Action::Read ? EPOLLIN : EPOLLOUT;
+    if (!Utils::modify_fd(epollfd_, conn.fd, id, client_events(event)))
+        close_conn(id);
 }

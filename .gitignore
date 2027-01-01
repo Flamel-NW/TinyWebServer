@@ -1,0 +1,18 @@
+# CMake 构建产物。build/root/ 是受版本控制的静态资源目录。
+/build/*
+!/build/root/
+/cmake-build-*/
+/compile_commands.json
+
+# 从仓库根目录运行时使用的本地静态资源副本
+/root/
+
+# 服务日志及轮转文件
+*_ServerLog
+*_ServerLog.*
+
+# 本地编辑器和测试缓存
+/.vscode/
+/.clangd/
+/.cache/clangd/
+__pycache__/
