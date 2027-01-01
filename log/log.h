@@ -1,81 +1,38 @@
 #ifndef LOG_H
 #define LOG_H
 
-#include "pch.h"
+#include <cstddef>
+#include <memory>
+#include <mutex>
 
-#include "config.h"
-#include "blocking_queue.h"
-
-// 这四个宏定义在其他文件中使用，主要用于不同类型的日志输出
-#define LOG_DEBUG(format, ...)\
-    if (!Config::close_log_) {\
-        Log::get_instance()->write_log(0, format, ##__VA_ARGS__);\
-        Log::get_instance()->flush();\
-    }
-    
-#define LOG_INFO(format, ...)\
-    if (!Config::close_log_) {\
-        Log::get_instance()->write_log(1, format, ##__VA_ARGS__);\
-        Log::get_instance()->flush();\
-    }
-
-#define LOG_WARN(format, ...)\
-    if (!Config::close_log_) {\
-        Log::get_instance()->write_log(2, format, ##__VA_ARGS__);\
-        Log::get_instance()->flush();\
-    }
-
-#define LOG_ERROR(format, ...)\
-    if (!Config::close_log_) {\
-        Log::get_instance()->write_log(3, format, ##__VA_ARGS__);\
-        Log::get_instance()->flush();\
-    }
-    
+#define LOG_DEBUG(...) Log::get_instance()->write_log(0, __VA_ARGS__)
+#define LOG_INFO(...)  Log::get_instance()->write_log(1, __VA_ARGS__)
+#define LOG_WARN(...)  Log::get_instance()->write_log(2, __VA_ARGS__)
+#define LOG_ERROR(...) Log::get_instance()->write_log(3, __VA_ARGS__)
 
 class Log {
 public:
-    // C++11以后，使用局部变量懒汉不用加锁
-    static Log* get_instance() {
-        static Log instance;
-        return &instance;
-    }
-    // 异步写日志公有方法，调用私有方法async_write_log
-    static void* flush_log_thread(void* args) {
-        return static_cast<Log*>(args)->async_write_log();
-    }
+    static Log* get_instance();
 
-    // 可选择的参数有日志文件，日志缓冲区大小，最大行数以及最长日志条队列
-    bool init(const char* filename, bool close_log = false, int buf_size = 8192, int max_lines = 5000000, int max_queue_size = 0);
-    // 将输出内容按照标准格式整理
-    void write_log(int level, const char* format, ...);
-    // 强制刷新缓冲区
-    void flush() {
-        mutex_.lock();
-        // 强制刷新写入流缓冲区
-        fflush(fp_);
-        mutex_.unlock();
-    }
+    // buf_size 为含前缀和换行的单行字节上限。队列容量为 0 时同步输出。
+    bool init(const char* filename, bool close_log = false, int buf_size = 8192,
+              int max_lines = 5000000, int max_queue_size = 0);
+    bool write_log(int level, const char* format, ...) __attribute__((format(printf, 3, 4)));
+
+    // flush 等待之前接收的记录写入系统。shutdown 还会停止接收、排空并回收写线程。
+    void flush();
+    void shutdown();
+    std::size_t full_waits() const;
 
 private:
+    Log() = default;
     ~Log();
+    struct State;
 
-    // 异步写日志方法
-    void* async_write_log();
-
-    FILE* fp_ = nullptr;                    // 打开log的文件指针
-    char dir_[128];                         // 路径名
-    char filename_[128];                    // log文件名
-    int max_lines_;                         // 日志最大行数        
-    char* buf_ = nullptr;                   // 日志缓冲区，要输出的内容
-    int buf_size_;                          // 日志缓冲区大小
-    long long count_;                       // 日志行数记录
-    int date_;                              // 按天分文件，记录当前时间是哪一天
-
-    pthread_t writer_;
-    bool isasync_ = false;                  // 是否启用异步日志
-    BlockingQueue<std::string>* log_queue_ = nullptr; // 阻塞队列
-    Mutex mutex_;                           // 互斥锁
-    bool close_log_;                         // 关闭日志
+    // 串行化提交和生命周期操作，后台消费者不需要此锁。
+    mutable std::mutex mutex_;
+    std::unique_ptr<State> state_;
+    std::size_t last_waits_ = 0;
 };
 
 #endif

@@ -2,11 +2,13 @@
 #include "thread_pool.h"
 #include "timer.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <future>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 void check(bool ok) {
@@ -95,6 +97,69 @@ void test_queue_shutdown() {
     auto reader = std::async(std::launch::async, [&] { return idle.pop(value); });
     idle.close();
     check(!reader.get());
+
+    using namespace std::chrono_literals;
+    BlockingQueue<int> full(1);
+    check(full.push(1));
+    auto writer = std::async(std::launch::async, [&] { return full.wait_push(2); });
+    check(writer.wait_for(30ms) == std::future_status::timeout);
+    full.close();
+    check(!writer.get() && full.pop(value) && value == 1 && !full.pop(value, 5000));
+}
+
+void test_queue_fifo() {
+    using namespace std::chrono;
+    BlockingQueue<int> queue(2);
+    int value = 0;
+    check(!queue.front(value) && !queue.back(value) && !queue.pop(value, 0));
+    check(queue.push(32) && queue.push(42) && queue.full() && !queue.push(52));
+    check(queue.front(value) && value == 32 && queue.back(value) && value == 42);
+    check(queue.pop(value) && value == 32 && queue.front(value) && value == 42);
+    for (int n = 43; n < 1043; ++n) {
+        check(queue.push(n) && queue.front(value) && value == n - 1);
+        check(queue.back(value) && value == n && queue.pop(value, 0) && value == n - 1);
+    }
+    queue.clear();
+    check(queue.empty() && queue.get_max_size() == 2);
+    const auto start = steady_clock::now();
+    check(!queue.pop(value, 120));
+    const auto elapsed = steady_clock::now() - start;
+    check(elapsed >= 110ms && elapsed < 2s);
+    auto reader = std::async(std::launch::async, [&] { return queue.pop(value, 2000); });
+    check(reader.wait_for(20ms) == std::future_status::timeout);
+    check(queue.push(10) && reader.get() && value == 10);
+}
+
+void test_queue_concurrent() {
+    using namespace std;
+    BlockingQueue<int> queue(3);
+    vector<future<vector<int>>> readers;
+    vector<future<void>> writers;
+    for (int i = 0; i < 4; ++i) {
+        readers.push_back(async(launch::async, [&] {
+            vector<int> items;
+            int value;
+            while (queue.pop(value))
+                items.push_back(value);
+            return items;
+        }));
+        writers.push_back(async(launch::async, [&, i] {
+            for (int n = 0; n < 1000; ++n)
+                check(queue.wait_push(1000 * i + n));
+        }));
+    }
+    for (auto& writer : writers)
+        writer.get();
+    queue.close();
+    vector<int> items;
+    for (auto& reader : readers) {
+        auto batch = reader.get();
+        items.insert(items.end(), batch.begin(), batch.end());
+    }
+    sort(items.begin(), items.end());
+    check(items.size() == 4000);
+    for (int i = 0; i < 4000; ++i)
+        check(items[i] == i);
 }
 }
 
@@ -105,6 +170,10 @@ int main(int argc, char** argv) {
         test_pool();
     else if (argc == 2 && std::string(argv[1]) == "queue")
         test_queue_shutdown();
+    else if (argc == 2 && std::string(argv[1]) == "fifo")
+        test_queue_fifo();
+    else if (argc == 2 && std::string(argv[1]) == "concurrent")
+        test_queue_concurrent();
     else
         return 1;
 }

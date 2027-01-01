@@ -1,201 +1,138 @@
 #ifndef BLOCKING_QUEUE_H
 #define BLOCKING_QUEUE_H
 
-#include "pch.h"
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
 
-#include "lock.h"
-
-/**
- * @brief 循环数组实现的阻塞序列，back_ = (back_ + 1) % max_size_;
- * 线程安全，每个操作前都要先加互斥锁，操作完后，再解锁
- */
+// 有界 FIFO。head_ 始终指向下一次出队的位置，尾部由 head_ 和 size_ 推导。
 template <typename T>
 class BlockingQueue {
 public:
-    // 初始化私有成员
-    BlockingQueue(int max_size = 1000) 
-        : size_(0), max_size_(max_size), front_(-1), back_(-1) {
-        if (max_size <= 0) {
-            STDERR_FUNC_LINE();
-            exit(EXIT_FAILURE);
-        }
-        // 构造函数创建循环数组
-        array_ = new T[max_size_];
+    explicit BlockingQueue(int capacity = 1000) {
+        if (capacity <= 0)
+            throw std::invalid_argument("Queue capacity must be positive");
+        slots_.resize(capacity);
     }
 
-    ~BlockingQueue() {
-        mutex_.lock();
-        if (array_ != nullptr)
-            delete[] array_;
-        mutex_.unlock();
-    }
+    BlockingQueue(const BlockingQueue&) = delete;
+    BlockingQueue& operator=(const BlockingQueue&) = delete;
 
-    // 停止接收新元素，消费者取完现有元素后退出。
+    // 关闭后拒绝新元素，已有元素仍可取完。所有者应先关闭并回收使用者，再销毁队列。
     void close() {
-        mutex_.lock();
-        closed_ = true;
-        cond_.broadcast();
-        mutex_.unlock();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+        }
+        readable_.notify_all();
+        writable_.notify_all();
     }
 
     void clear() {
-        mutex_.lock();
-        size_ = 0;
-        front_ = back_ = -1;
-        mutex_.unlock();
-    }
-
-    bool full() {
-        mutex_.lock();
-        if (size_ >= max_size_) {
-            mutex_.unlock();
-            return true;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            while (size_)
+                remove_front();
         }
-        mutex_.unlock();
-        return false;
+        writable_.notify_all();
     }
 
-    bool empty() {
-        mutex_.lock();
-        if (size_ == 0) {
-            mutex_.unlock();
-            return true;
-        }
-        mutex_.unlock();
-        return false;
+    bool full() const { return get_size() == get_max_size(); }
+    bool empty() const { return get_size() == 0; }
+    int get_max_size() const { return static_cast<int>(slots_.size()); }
+
+    int get_size() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return static_cast<int>(size_);
     }
 
-    bool front(T& value) {
-        mutex_.lock();
-        if (size_ == 0) {
-            mutex_.unlock();
+    std::size_t full_waits() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return full_waits_;
+    }
+
+    bool front(T& value) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!size_)
             return false;
-        }
-        value = array_[front_];
-        mutex_.unlock();
+        value = *slots_[head_];
         return true;
     }
 
-    bool back(T& value) {
-        mutex_.lock();
-        if (size_ == 0) {
-            mutex_.unlock();
+    bool back(T& value) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!size_)
             return false;
-        }
-        value = array_[back_];
-        mutex_.unlock();
+        value = *slots_[(head_ + size_ - 1) % slots_.size()];
         return true;
     }
 
-    int get_size() {
-        int temp = 0;
-        mutex_.lock();
-        temp = size_;
-        mutex_.unlock();
-        return temp;
-    }
+    // push 在满队列上立即失败。wait_push 等待空位或关闭。
+    bool push(T item) { return enqueue(std::move(item), false); }
+    bool wait_push(T item) { return enqueue(std::move(item), true); }
 
-    int get_max_size() {
-        int temp = 0;
-        mutex_.lock();
-        temp = max_size_;
-        mutex_.unlock();
-        return temp;
-    }
-
-    /**
-     * @brief 往队列添加元素，需要将所有使用队列的线程先唤醒
-     * 当有元素push进队列，相当于生产者生产了一个元素
-     * 若当前没有线程等待条件变量，则唤醒无意义
-     * 
-     * @param item 
-     * @return true 
-     * @return false 
-     */
-    bool push(const T& item) {
-        mutex_.lock();
-        if (closed_ || size_ >= max_size_) {
-            mutex_.unlock();
-            return false;
-        }
-        // 将新增数据放在循环数组的对应位置
-        back_ = (back_ + 1) % max_size_;
-        array_[back_] = item;
-        size_++;
-
-        cond_.broadcast();
-        mutex_.unlock();
-        return true;
-    }
-
-    // pop时，如果当前队列没有元素，将会等待条件变量
     bool pop(T& item) {
-        mutex_.lock();
-        // 多个消费者的时候，这里要是用while而不是if
-        while (!closed_ && size_ <= 0) {
-            // 当重新抢到互斥锁，Cond::wait返回为0
-            if (!cond_.wait(mutex_.get())) {
-                mutex_.unlock();
-                return false;
-            }
-        }
-        
-        if (size_ == 0) {
-            mutex_.unlock();
-            return false;
-        }
-        // 取出循环队列首的元素
-        front_ = (front_ + 1) % max_size_;
-        item = array_[front_];
-        size_--;
-        mutex_.unlock();
-        return true; 
+        std::unique_lock<std::mutex> lock(mutex_);
+        readable_.wait(lock, [this] { return closed_ || size_; });
+        return take(item, lock);
     }
 
-    /**
-     * @brief 增加了超时处理，再项目中没有用到
-     * 在Cond::wait改为Cond::timewait，增加了等待的事件，只指定时间内能抢到互斥锁即可
-     * 其他逻辑不变
-     * 
-     * @param item 
-     * @param timeout 单位ms 
-     * @return true 
-     * @return false 
-     */
-    bool pop(T& item, int timeout) {
-        struct timespec t = { 0, 0 };
-        struct timeval now = { 0, 0 };
-        gettimeofday(&now, nullptr);
-        mutex_.lock();
-        if (!closed_ && size_ <= 0) {
-            t.tv_sec = now.tv_sec + timeout / 1000;
-            t.tv_nsec = (timeout % 1000) * 1000;
-            if (!cond_.timewait(mutex_.get(), t)) {
-                mutex_.unlock();
-                return false;
-            }
-        }
-        if (size_ <= 0) {
-            mutex_.unlock();
-            return false;
-        }
-
-        front_ = (front_ + 1) % max_size_;
-        item = array_[front_];
-        size_--;
-        mutex_.unlock();
-        return true;
+    // 使用同一个单调时钟截止时间，非正毫秒数只尝试一次。
+    bool pop(T& item, int timeout_ms) {
+        using namespace std::chrono;
+        const auto deadline = steady_clock::now() + milliseconds(timeout_ms);
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (timeout_ms > 0)
+            readable_.wait_until(lock, deadline, [this] { return closed_ || size_; });
+        return take(item, lock);
     }
 
 private:
-    Mutex mutex_;
-    Cond cond_;
+    bool enqueue(T&& item, bool wait) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!closed_ && size_ == slots_.size()) {
+            if (!wait)
+                return false;
+            ++full_waits_;
+            writable_.wait(lock, [this] { return closed_ || size_ < slots_.size(); });
+        }
+        if (closed_)
+            return false;
+        slots_[(head_ + size_) % slots_.size()].emplace(std::move(item));
+        ++size_;
+        lock.unlock();
+        readable_.notify_one();
+        return true;
+    }
 
-    T* array_;
-    int size_;
-    int max_size_;
-    int front_;
-    int back_;
+    void remove_front() {
+        slots_[head_].reset();
+        head_ = (head_ + 1) % slots_.size();
+        --size_;
+    }
+
+    bool take(T& item, std::unique_lock<std::mutex>& lock) {
+        if (!size_)
+            return false;
+        item = std::move(*slots_[head_]);
+        remove_front();
+        lock.unlock();
+        writable_.notify_one();
+        return true;
+    }
+
+    mutable std::mutex mutex_;
+    std::condition_variable readable_;
+    std::condition_variable writable_;
+    std::vector<std::optional<T>> slots_;
+    std::size_t head_ = 0;
+    std::size_t size_ = 0;
+    std::size_t full_waits_ = 0;
     bool closed_ = false;
 };
 

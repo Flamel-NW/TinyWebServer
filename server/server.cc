@@ -3,9 +3,11 @@
 #include "utils.h"
 
 #include <climits>
+#include <netinet/in.h>
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
 #include <system_error>
+#include <unistd.h>
 
 using namespace std;
 
@@ -40,9 +42,8 @@ Server::Server(int port, bool close_log, bool write_log,
     signal_fd_ = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
     check_system(signal_fd_ >= 0, "signalfd");
 
-    if (!close_log && !Log::get_instance()->init("./ServerLog", close_log, 2000, 800000,
-                                                 write_log ? 800 : 0))
-        throw runtime_error("Cannot open server log");
+    if (!Log::get_instance()->init("./ServerLog", close_log, 2000, 800000, write_log ? 800 : 0))
+        throw runtime_error("Cannot initialize server log");
 
     thread_pool_.reset(new ThreadPool(thread_pool_size));
 }
@@ -53,6 +54,8 @@ Server::~Server() {
     // 工作线程最后一次投递完成结果前，连接、完成队列和 eventfd 均须有效。
     db_pool_.shutdown();
     thread_pool_->shutdown();
+    // 所有日志生产者退出后再排空队列，恢复信号掩码前回收写线程。
+    Log::get_instance()->shutdown();
     while (!connections_.empty()) {
         auto it = connections_.begin();
         it->second.pending = false; // 所有任务已结束，丢弃未消费的结果。

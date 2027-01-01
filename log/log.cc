@@ -1,144 +1,248 @@
 #include "log.h"
-#include "pch.h"
+#include "blocking_queue.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdarg>
+#include <cstdio>
+#include <ctime>
+#include <fcntl.h>
+#include <future>
+#include <string>
+#include <string_view>
+#include <sys/time.h>
+#include <thread>
+#include <unistd.h>
 
 using namespace std;
 
-Log::~Log() {
-    if (isasync_) {
-        log_queue_->close();
-        pthread_join(writer_, nullptr);
+namespace {
+struct Timestamp {
+    tm local{};
+    timeval now{};
+    char day[32]{};
+
+    bool read() {
+        return gettimeofday(&now, nullptr) == 0 && localtime_r(&now.tv_sec, &local) &&
+               strftime(day, sizeof(day), "%Y_%m_%d", &local) != 0;
     }
-    delete log_queue_;
-    delete[] buf_;
-    if (fp_ != nullptr)
-        fclose(fp_);
-}
+};
 
-void* Log::async_write_log() {
-    string temp;
-    // 从阻塞队列中取出一个日志string，写入文件
-    while (log_queue_->pop(temp)) {
-        mutex_.lock();
-        fputs(temp.c_str(), fp_);
-        mutex_.unlock();
-    }
-    return nullptr;
-}
+struct Record {
+    string day;
+    string line;
+    unique_ptr<promise<void>> barrier;
+};
 
-// 异步需要设置阻塞队列的长度，同步不需要设置
-bool Log::init(const char* filename, bool close_log, int buf_size, int max_lines, int max_queue_size) {
-    close_log_ = close_log;
-    // 输出内容的长度
-    buf_size_ = buf_size;
-    buf_ = new char[buf_size_];
-    bzero(buf_, sizeof(char) * buf_size_);
-    // 日志的最大行数
-    max_lines_ = max_lines;
-
-    time_t t = time(nullptr);
-    struct tm local_tm{};
-    struct tm* p_tm = localtime_r(&t, &local_tm);
-    // 从后往前找到第一个/的位置
-    const char* p = strrchr(filename, '/');
-    char log_name[512];
-    bzero(log_name, sizeof(log_name));
-
-    // 相当于自定义日志名
-    // 若输入的文件名没有/，则直接将时间+文件名作为日志名
-    if (p == nullptr) {
-        snprintf(log_name, sizeof(log_name), "%d_%02d_%02d_%s", p_tm->tm_year + 1900, p_tm->tm_mon + 1, p_tm->tm_mday, filename);
+// 保留一字节给换行。vsnprintf 的返回值可能大于实际写入长度。
+void finish_line(string& line, size_t prefix, int length) {
+    const auto available = line.size() - prefix - 1;
+    if (length < 0) {
+        line.resize(prefix);
+        line.append(string_view("[format error]").substr(0, available));
+    } else if (static_cast<size_t>(length) > available) {
+        constexpr string_view marker = "[truncated]";
+        const auto count = min(marker.size(), available);
+        line.resize(line.size() - 1);
+        line.replace(line.size() - count, count, marker.substr(0, count));
     } else {
-        // 将/的位置向后移动一个位置，然后复制到filename_中
-        // p - filename + 1是文件所在路径文件夹的长度
-        // dir_相当于./
-        strcpy(filename_, p + 1);
-        strncpy(dir_, filename, p - filename + 1);
-        // 后面的参数和format有关
-        snprintf(log_name, sizeof(log_name), "%s%d_%02d_%02d_%s", dir_, p_tm->tm_year + 1900, p_tm->tm_mon + 1, p_tm->tm_mday, filename_);
+        line.resize(prefix + length);
     }
-    date_ = p_tm->tm_mday;
+    for (size_t i = prefix; i < line.size(); ++i)
+        if (line[i] == '\r' || line[i] == '\n' || line[i] == '\0')
+            line[i] = ' ';
+    line.push_back('\n');
+}
+}
 
-    fp_ = fopen(log_name, "a");
-    if (fp_ == nullptr)
-        return false;
-    if (max_queue_size > 0) {
-        log_queue_ = new BlockingQueue<string>(max_queue_size);
-        // 创建失败则沿用同步写入路径。
-        isasync_ = pthread_create(&writer_, nullptr, flush_log_thread, this) == 0;
+struct Log::State {
+    string directory;
+    string filename;
+    size_t line_limit;
+    size_t max_lines;
+    unique_ptr<BlockingQueue<Record>> queue;
+    thread writer;
+
+    // 异步模式启动后，只有消费者操作以下文件状态。
+    int fd = -1;
+    string day;
+    size_t part = 0;
+    size_t lines = 0;
+    bool reported_failure = false;
+
+    ~State() {
+        if (writer.joinable()) {
+            queue->close();
+            writer.join();
+        }
+        if (fd >= 0)
+            close(fd);
     }
+
+    bool open_file(const string& date) {
+        // 写入出错后重开当前分卷，避免持续故障时每条记录都新建文件。
+        const size_t next = date != day ? 0 : part + (lines >= max_lines);
+        string path = directory + date + "_" + filename;
+        if (next)
+            path += "." + to_string(next);
+
+        int replacement = open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+        if (replacement < 0) {
+            // 保留原文件和分卷号，下条记录再试。首次打开失败时使用标准错误流。
+            if (!reported_failure)
+                fprintf(stderr, "Log open failed (errno=%d), using %s\n", errno,
+                        fd >= 0 ? "previous file" : "stderr");
+            reported_failure = true;
+            return false;
+        }
+        if (fd >= 0)
+            close(fd);
+        fd = replacement;
+        if (date != day || next != part)
+            lines = 0;
+        day = date;
+        part = next;
+        return true;
+    }
+
+    void append(const Record& record) {
+        const bool ready = (fd >= 0 && record.day == day && lines < max_lines) ||
+                           open_file(record.day);
+
+        // 直接写描述符，处理短写；文件出错时将尚未写出的部分送往标准错误流。
+        string_view remaining(record.line);
+        while (!remaining.empty()) {
+            ssize_t n = write(fd >= 0 ? fd : STDERR_FILENO, remaining.data(), remaining.size());
+            if (n > 0) {
+                remaining.remove_prefix(static_cast<size_t>(n));
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (fd >= 0) {
+                if (!reported_failure)
+                    fprintf(stderr, "Log write failed (errno=%d), using stderr\n", errno);
+                reported_failure = true;
+                close(fd);
+                fd = -1;
+            } else {
+                return;
+            }
+        }
+        if (fd >= 0) {
+            ++lines;
+            if (ready)
+                reported_failure = false;
+        }
+    }
+
+    void consume() {
+        Record record;
+        while (queue->pop(record)) {
+            if (record.barrier)
+                record.barrier->set_value();
+            else
+                append(record);
+        }
+    }
+};
+
+Log* Log::get_instance() {
+    static Log instance;
+    return &instance;
+}
+
+Log::~Log() {
+    shutdown();
+}
+
+bool Log::init(const char* filename, bool close_log, int buf_size, int max_lines, int max_queue_size) {
+    lock_guard<mutex> lock(mutex_);
+    if (state_)
+        return false;
+    last_waits_ = 0;
+    if (close_log)
+        return true;
+    if (!filename || !*filename || buf_size < 64 || max_lines <= 0 || max_queue_size < 0)
+        return false;
+
+    Timestamp stamp;
+    if (!stamp.read())
+        return false;
+    auto state = make_unique<State>();
+    const string path(filename);
+    const auto slash = path.rfind('/');
+    if (slash != string::npos)
+        state->directory = path.substr(0, slash + 1);
+    state->filename = path.substr(state->directory.size());
+    if (state->filename.empty())
+        return false;
+
+    state->line_limit = buf_size;
+    state->max_lines = max_lines;
+    state->open_file(stamp.day);
+    if (max_queue_size > 0) {
+        state->queue = make_unique<BlockingQueue<Record>>(max_queue_size);
+        try {
+            state->writer = thread(&State::consume, state.get());
+        } catch (const system_error&) {
+            state->queue.reset();
+            fprintf(stderr, "Cannot start log writer, using synchronous logging\n");
+        }
+    }
+    state_ = std::move(state);
     return true;
 }
 
-void Log::write_log(int level, const char* format, ...) {
-    struct timeval now = { 0, 0 };
-    gettimeofday(&now, nullptr);
-    time_t t = now.tv_sec;
-    struct tm local_tm{};
-    struct tm* p_tm = localtime_r(&t, &local_tm);
-    char str[16];
-    bzero(str, sizeof(str));
+bool Log::write_log(int level, const char* format, ...) {
+    lock_guard<mutex> lock(mutex_);
+    Timestamp stamp;
+    if (!state_ || !format || !stamp.read())
+        return false;
 
-    // 日志分级
-    if (level == 0) strcpy(str, "[debug]:");
-    else if (level == 1) strcpy(str, "[info]:");
-    else if (level == 2) strcpy(str, "[warn]:");
-    else if (level == 3) strcpy(str, "[error]:");
-    else strcpy(str, "[info]:");
-    
-    mutex_.lock();
-    // 更新现有行数
-    count_++;
+    constexpr const char* levels[] = {"debug", "info", "warn", "error"};
+    const auto label = levels[level >= 0 && level <= 3 ? level : 1];
+    const auto& t = stamp.local;
+    string line(state_->line_limit, '\0');
+    const int n = snprintf(line.data(), line.size(), "%04d-%02d-%02d %02d:%02d:%02d.%06ld [%s]: ",
+                           t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min,
+                           t.tm_sec, static_cast<long>(stamp.now.tv_usec), label);
+    if (n < 0 || static_cast<size_t>(n) >= line.size())
+        return false;
 
-    // 日志不是今天或写入的日志行数是最大行的倍数
-    // max_lines_为最大行数
-    if (date_ != p_tm->tm_mday || count_ % max_lines_ == 0) {
-        char new_log[512];
-        bzero(new_log, sizeof(new_log));
-        fflush(fp_);
-        fflush(fp_);
-        char tail[48]{};
-        strftime(tail, sizeof(tail), "%Y_%m_%d_", p_tm);
+    va_list args;
+    va_start(args, format);
+    const int length = vsnprintf(line.data() + n, line.size() - n, format, args);
+    va_end(args);
+    finish_line(line, n, length);
 
-        // 如果时间不是今天，则创建今天的日志，更新date_和count_
-        if (date_ != p_tm->tm_mday) {
-            snprintf(new_log, sizeof(new_log), "%s%s%s", dir_, tail, filename_);
-            date_ = p_tm->tm_mday;
-            count_ = 0;
-        } else {
-            // 超过了最大行，在之前的日志名基础上加后缀，count_/max_lines_
-            snprintf(new_log, sizeof(new_log), "%s%s%s.%lld", dir_, tail, filename_, count_ / max_lines_);
-        }
-        fp_ = fopen(new_log, "a");
-    }
+    Record record{stamp.day, std::move(line), nullptr};
+    if (state_->queue)
+        return state_->queue->wait_push(std::move(record));
+    state_->append(record);
+    return true;
+}
 
-    mutex_.unlock();
-    
-    va_list valist;
-    // 将传入的format参数赋值给valist，便于格式化输出
-    va_start(valist, format);
+void Log::flush() {
+    lock_guard<mutex> lock(mutex_);
+    if (!state_ || !state_->queue)
+        return;
+    auto barrier = make_unique<promise<void>>();
+    auto done = barrier->get_future();
+    if (state_->queue->wait_push({{}, {}, std::move(barrier)}))
+        done.get();
+}
 
-    string temp;
-    mutex_.lock();
+void Log::shutdown() {
+    lock_guard<mutex> lock(mutex_);
+    if (!state_)
+        return;
+    if (state_->queue)
+        last_waits_ = state_->queue->full_waits();
+    state_.reset();
+    if (last_waits_)
+        fprintf(stderr, "Log queue full waits=%zu\n", last_waits_);
+}
 
-    // 写入内容格式：时间 + 内容
-    // 时间格式化，snprintf成功返回写字符的总数，其中不包括结尾的空字符
-    int n = snprintf(buf_, 48, "%d-%02d-%02d %02d:%02d:%02d.%06ld %s ",
-        p_tm->tm_year + 1900, p_tm->tm_mon + 1, p_tm->tm_mday,
-        p_tm->tm_hour, p_tm->tm_min, p_tm->tm_sec, now.tv_usec, str);
-    // 内容格式化，用于向字符串中打印数据、数据格式用户自定义，返回写入到字符数组str中的字符个数，其中不包括结尾的空字符
-    int m = vsnprintf(buf_ + n, buf_size_ - 1, format, valist);
-    buf_[n + m] = '\n';
-    buf_[n + m + 1] = '\0';
-    temp = buf_;
-
-    mutex_.unlock();
-
-    // 若isasync_为true表示异步，默认为同步
-    // 若异步，则将日志信息加入阻塞队列，同步则加锁向文件中写
-    if (!isasync_ || !log_queue_->push(temp)) {
-        mutex_.lock();
-        fputs(temp.c_str(), fp_);
-        mutex_.unlock();
-    }
-    va_end(valist);
+size_t Log::full_waits() const {
+    lock_guard<mutex> lock(mutex_);
+    return state_ && state_->queue ? state_->queue->full_waits() : last_waits_;
 }

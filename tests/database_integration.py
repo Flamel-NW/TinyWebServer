@@ -176,6 +176,39 @@ def check_registration(binary, work, actor, db_password):
     print(f"actor={actor} 写入失败、12 路同名注册、独立盐和日志脱敏通过", flush=True)
 
 
+def check_log_shutdown(binary, work, actor, async_log):
+    logdir = work / f"concurrent-logs-{actor}-{async_log}"
+    logdir.mkdir()
+    (logdir / "root").symlink_to(ASSETS, target_is_directory=True)
+    clients, rounds = 16, 16
+    barrier = threading.Barrier(clients)
+    name, password = secrets.token_hex(10), secrets.token_hex(16)
+    extra = ("-l", "0", "-w", str(async_log))
+    with server(binary, actor, 3, logdir, extra) as (_, port):
+        # 仅在隔离实例中暂时撤销读表权限，每次请求应产生一条可核对的错误日志。
+        sql("REVOKE SELECT ON tws_test.user FROM 'tws_app'@'localhost'")
+        try:
+            def client(_):
+                for n in range(rounds):
+                    result = post(port, name, password, barrier=barrier if n == 0 else None)
+                    require(result == 500, "未产生预期的数据库查询失败")
+
+            with ThreadPoolExecutor(max_workers=clients) as pool:
+                list(pool.map(client, range(clients)))
+        finally:
+            sql("GRANT SELECT ON tws_test.user TO 'tws_app'@'localhost'")
+
+    # server 上下文已发送 SIGTERM 并等待退出。此处不再轮询或补充刷新。
+    logs = b"".join(path.read_bytes() for path in logdir.glob("*ServerLog*"))
+    lines = logs.splitlines(keepends=True)
+    require(len(lines) == clients * rounds and
+            all(line.endswith(b"[error]: Account operation=login result=error\n") for line in lines),
+            f"停机后日志条数或内容异常，共 {len(lines)} 条")
+    require(name.encode() not in logs and password.encode() not in logs, "并发日志包含凭据")
+    print(f"actor={actor} 异步日志={async_log} 并发={clients} SIGTERM 后核对 {len(lines)} 条日志通过",
+          flush=True)
+
+
 def check_recovery(binary, work, db):
     name, password = secrets.token_hex(8), secrets.token_hex()
     with server(binary, 1, 3, extra_args=("-c", "1")) as (_, port):
@@ -212,6 +245,8 @@ def main():
             check_migration(binary)
             for actor in (0, 1):
                 check_registration(binary, work, actor, db_password)
+                for async_log in (0, 1):
+                    check_log_shutdown(binary, work, actor, async_log)
             if args.full:
                 for script, flag in (("http_integration.py", "--accounts"), ("concurrency.py", "--timeouts")):
                     subprocess.run([sys.executable, "-B", TESTS / script, binary, flag], check=True, timeout=180)
