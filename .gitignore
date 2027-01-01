@@ -4,3 +4,6 @@
 # 运行日志
 /*_ServerLog
 /*_ServerLog.*
+
+# Python 联调脚本
+__pycache__/
