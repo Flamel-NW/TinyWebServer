@@ -375,7 +375,7 @@ void Server::apply_result(uint64_t id, HttpConn::Action action) {
     }
     // 停机前已经生成的响应头可能仍允许复用。写完后即使返回 Read/Process 也不再派发。
     if (action == HttpConn::Action::Finish || (drain_deadline_ && action != HttpConn::Action::Write)) {
-        if (!drain_deadline_ && !opt_linger_)
+        if (!drain_deadline_ && !opt_linger_ && !conn.http.rejected_early())
             close_conn(id);
         else
             begin_linger(id, conn);

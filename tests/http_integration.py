@@ -64,6 +64,32 @@ def check_pipeline(port):
             raise RuntimeError("要求关闭后多出响应数据")
 
 
+def check_pipeline_limit(port):
+    # 首个响应仍在发送队列中时提交下一条请求，提前拒绝不能复位前一个响应。
+    image = (ASSETS / "frame.jpg").read_bytes()
+    for size in (65536, 65537, 102400):
+        with socket.socket() as sock, sock.makefile("rb") as stream:
+            sock.settimeout(4)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+            sock.connect((HOST, port))
+            sock.sendall(b"GET /frame.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            if stream.readline() != b"HTTP/1.1 200 OK\r\n":
+                raise RuntimeError("流水线首条请求失败")
+            first = http.client.parse_headers(stream)
+            sock.sendall(b"POST /5 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                         + f"Content-Length: {size}\r\n\r\n".encode() + b"x" * size)
+            time.sleep(.05)  # 模拟慢读客户端
+            if int(first["Content-Length"]) != len(image) or stream.read(len(image)) != image:
+                raise RuntimeError(f"后续 {size} 字节的请求截断了首条响应")
+            status = 200 if size == 65536 else 413
+            body = (ASSETS / "picture.html").read_bytes() if status == 200 else b"413 Payload Too Large\n"
+            if not stream.readline().startswith(f"HTTP/1.1 {status} ".encode()):
+                raise RuntimeError(f"第二条响应应为 {status}")
+            second = http.client.parse_headers(stream)
+            if int(second["Content-Length"]) != len(body) or stream.read() != body:
+                raise RuntimeError("第二条响应不完整或连接未正常结束")
+
+
 def check_expect(port):
     headers = (b"POST /5 HTTP/1.1\r\nHost: localhost\r\neXpEcT: 100-CoNtInUe\r\n"
                b"Content-Length: 10\r\n\r\n")
@@ -356,6 +382,7 @@ def main():
             with server(binary, actor, mode) as (_, port):
                 check_keep_alive(port)
                 check_pipeline(port)
+                check_pipeline_limit(port)
                 check_expect(port)
                 check_half_close(port)
                 check_download(port, "xxx.jpg", "image/jpeg")

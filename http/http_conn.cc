@@ -124,6 +124,11 @@ bool HttpConn::read_once(bool half_closed) {
 
 HttpConn::Action HttpConn::process() {
     const auto result = request_.parse(input_);
+    // 请求尚未完整读入就拒绝时，直接关闭可能连上一条响应也一起复位。
+    auto reject = [this](int status, const char* reason) {
+        rejected_early_ = !eof_;
+        return error(status, reason);
+    };
     // 无法确定请求边界时不能继续复用连接。
     keep_alive_ = false;
     switch (result) {
@@ -136,13 +141,13 @@ HttpConn::Action HttpConn::process() {
             writing_continue_ = true;
             return prepare_write();
         case HttpRequest::Result::ExpectationFailed:
-            return error(417, "Expectation Failed");
+            return reject(417, "Expectation Failed");
         case HttpRequest::Result::Invalid:
-            return error(400, "Bad Request");
+            return reject(400, "Bad Request");
         case HttpRequest::Result::HeadersTooLarge:
-            return error(431, "Request Header Fields Too Large");
+            return reject(431, "Request Header Fields Too Large");
         case HttpRequest::Result::BodyTooLarge:
-            return error(413, "Payload Too Large");
+            return reject(413, "Payload Too Large");
         case HttpRequest::Result::Ready:
             keep_alive_ = request_.keep_alive() && (!eof_ || input_.size() > request_.size());
             return do_request();

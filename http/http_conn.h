@@ -41,6 +41,7 @@ public:
     void stop_keep_alive() { close_after_response_ = true; }
     bool has_pending_write() const { return bytes_unsent_ != 0; }
     bool has_sent_response() const { return sent_response_; }
+    bool rejected_early() const { return rejected_early_; }
 
 private:
     Action do_request();
@@ -58,6 +59,7 @@ private:
     bool keep_alive_ = false;
     bool writing_continue_ = false;
     bool sent_response_ = false;
+    bool rejected_early_ = false;
     std::atomic<bool> close_after_response_{false};
 
     HttpRequest request_;
