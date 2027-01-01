@@ -25,7 +25,8 @@ private:
 class HttpConn {
 public:
     // Process 表示上一次读取已带回下一条请求的数据，不再等待新的可读事件。
-    enum class Action { Read, Process, Write, Close };
+    // Finish 表示最后一个响应已完整交给内核，Close 表示直接回收。
+    enum class Action { Read, Process, Write, Finish, Close };
 
     HttpConn() = default;
     ~HttpConn() { unmap(); }
@@ -54,6 +55,7 @@ private:
     bool trig_mode_ = false;
     bool eof_ = false;
     bool keep_alive_ = false;
+    bool writing_continue_ = false;
     std::atomic<bool> close_after_response_{false};
 
     HttpRequest request_;

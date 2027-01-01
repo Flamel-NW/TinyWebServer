@@ -52,6 +52,9 @@ HttpRequest::Result HttpRequest::parse(string_view input) {
                 return result;
         }
         offset_ = scan_ = end + 2;
+        // 只在刚读完全部头部时发出一次通知。已收到正文或正文为空时可省略 100。
+        if (headers_done_ && expect_continue_ && content_length_ != 0 && input.size() == offset_)
+            return Result::Continue;
     }
 
     // 空行之后固定正文起点。分段到达的正文不参与行扫描。
@@ -111,6 +114,16 @@ HttpRequest::Result HttpRequest::parse_header(string_view line) {
     } else if (equals_ci(name, "Transfer-Encoding")) {
         // 本服务器只接受已知长度的请求体，避免误判下一条请求的起点。
         return Result::Invalid;
+    } else if (equals_ci(name, "Expect")) {
+        for (;;) {
+            const auto comma = value.find(',');
+            if (!equals_ci(trim(value.substr(0, comma)), "100-continue"))
+                return Result::ExpectationFailed;
+            if (comma == string_view::npos)
+                break;
+            value.remove_prefix(comma + 1);
+        }
+        expect_continue_ = true;
     } else if (equals_ci(name, "Connection")) {
         while (!value.empty()) {
             const auto comma = value.find(',');

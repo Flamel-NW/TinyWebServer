@@ -39,6 +39,7 @@ private:
         HttpConn http;
         TimerUtil timer;
         bool pending = false;
+        bool lingering = false;
         bool closing = false;
     };
 

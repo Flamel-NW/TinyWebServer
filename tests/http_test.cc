@@ -93,14 +93,34 @@ extern "C" ssize_t __wrap_writev(int, const iovec* vectors, int count) {
 }
 
 namespace {
-void test_connection(bool et, bool mapped) {
+void test_expect() {
+    const string prefix = "POST /5 HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n";
+    const string headers = prefix + "Content-Length: 10\r\n\r\n";
+    HttpRequest req;
+    for (size_t i = 1; i < headers.size(); ++i)
+        check(req.parse(std::string_view(headers).substr(0, i)) == Result::Incomplete,
+              "在头部完整前发送了 100");
+    check(req.parse(headers) == Result::Continue && req.parse(headers) == Result::Incomplete,
+          "等待正文时应只发送一次 100");
+    check(req.parse(headers + "view=photo") == Result::Ready, "100 后丢失正文边界");
+    check(HttpRequest{}.parse(prefix + "Content-Length: 0\r\n\r\n") == Result::Ready,
+          "空正文不应发送 100");
+    check(HttpRequest{}.parse(prefix + "Content-Length: 65537\r\n\r\n") == Result::BodyTooLarge,
+          "超限正文不应发送 100");
+    check(HttpRequest{}.parse(prefix + "Expect: other\r\n\r\n") == Result::ExpectationFailed,
+          "不支持的期望应被拒绝");
+}
+
+void test_connection(bool et, bool mapped, bool expect = false) {
     DocumentRoot root("root");
     std::ifstream file(mapped ? "root/favicon.ico" : "root/picture.html", std::ios::binary);
     check(file.good(), "无法读取测试页面");
     string page((std::istreambuf_iterator<char>(file)), {});
     const string body = mapped ? "" : "view=photo";
-    const string headers = mapped ? "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                                  : form_header("/5", body.size());
+    string headers = mapped ? "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                            : form_header("/5", body.size());
+    if (expect)
+        headers.insert(headers.size() - 2, "Expect: 100-continue\r\n");
     const string mime = mapped ? "image/x-icon" : "text/html; charset=utf-8";
     for (size_t cut = 0; cut <= body.size(); ++cut) {
         int fd[2];
@@ -114,6 +134,15 @@ void test_connection(bool et, bool mapped) {
             return conn.process();
         };
         Action action = feed(headers + body.substr(0, cut));
+        if (expect && !cut) {
+            output.clear();
+            write_calls = 0;
+            check(action == Action::Write && conn.write() == Action::Write && write_calls == 4,
+                  "中间响应短写或 EAGAIN 未保留进度");
+            check(conn.write() == Action::Read && output == "HTTP/1.1 100 Continue\r\n\r\n",
+                  "100 响应不完整或未返回读状态");
+            action = conn.process();
+        }
         if (cut < body.size()) {
             check(action == Action::Read, "正文未收齐时应继续等待");
             action = feed(body.substr(cut));
@@ -136,7 +165,11 @@ void test_connection(bool et, bool mapped) {
 int main(int argc, char** argv) try {
     if (argc == 2 && string(argv[1]) == "parser")
         test_parser();
-    else if (argc == 2 && string(argv[1]) == "io") {
+    else if (argc == 2 && string(argv[1]) == "expect") {
+        test_expect();
+        for (bool et : {false, true})
+            test_connection(et, false, true);
+    } else if (argc == 2 && string(argv[1]) == "io") {
         for (bool et : {false, true}) {
             test_connection(et, false);
             test_connection(et, true);

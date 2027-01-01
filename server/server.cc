@@ -19,6 +19,7 @@ void check_system(bool ok, const char* operation) {
 }
 
 constexpr auto idle_timeout = chrono::seconds(3 * Server::TIMESLOT);
+constexpr auto linger_timeout = chrono::seconds(1);
 constexpr auto drain_timeout = chrono::seconds(5);
 }
 
@@ -77,10 +78,10 @@ Server::~Server() {
 void Server::event_listen() {
     listenfd_ = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     check_system(listenfd_ >= 0, "socket");
-    struct linger linger_opt = {opt_linger_, 1};
-    setsockopt(listenfd_, SOL_SOCKET, SO_LINGER, &linger_opt, sizeof(linger_opt));
+    // 保持内核默认的非阻塞关闭。-o 1 的等待由 epoll 和定时器管理。
     int reuse = 1;
-    setsockopt(listenfd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    check_system(setsockopt(listenfd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0,
+                 "setsockopt SO_REUSEADDR");
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -229,7 +230,7 @@ void Server::dispatch(uint64_t id, uint32_t events) {
     if (it == connections_.end() || it->second.closing || it->second.pending)
         return;
     Connection& conn = it->second;
-    if (events & (EPOLLERR | EPOLLHUP)) {
+    if (conn.lingering || (events & (EPOLLERR | EPOLLHUP))) {
         close_conn(id);
         return;
     }
@@ -321,6 +322,18 @@ void Server::apply_result(uint64_t id, HttpConn::Action action) {
     if (conn.closing || action == HttpConn::Action::Close ||
         (drain_deadline_ && action != HttpConn::Action::Write)) {
         close_conn(id);
+        return;
+    }
+    if (action == HttpConn::Action::Finish) {
+        // 最后一次 writev 已完成。关闭写方向，让对端读到 EOF，等待期间不再派发请求。
+        if (!opt_linger_ || shutdown(conn.fd, SHUT_WR) != 0 ||
+            !Utils::modify_fd(epollfd_, conn.fd, id, client_events(EPOLLRDHUP))) {
+            close_conn(id);
+            return;
+        }
+        conn.lingering = true;
+        conn.timer.expire = TimerUtil::Clock::now() + linger_timeout;
+        timers_.modify_timer(&conn.timer);
         return;
     }
     if (action == HttpConn::Action::Process) {

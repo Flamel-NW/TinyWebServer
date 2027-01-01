@@ -13,7 +13,7 @@ import tempfile
 import time
 from urllib.parse import urlencode
 
-from concurrency import HOST, ROOT, server
+from concurrency import HOST, ROOT, fd_count, get_page, server
 
 ASSETS = ROOT / "root"
 
@@ -62,6 +62,66 @@ def check_pipeline(port):
                 raise RuntimeError("连续请求的响应边界错误")
         if stream.read(1):
             raise RuntimeError("要求关闭后多出响应数据")
+
+
+def check_expect(port):
+    headers = (b"POST /5 HTTP/1.1\r\nHost: localhost\r\neXpEcT: 100-CoNtInUe\r\n"
+               b"Content-Length: 10\r\n\r\n")
+    with socket.create_connection((HOST, port), timeout=2) as sock, sock.makefile("rb") as stream:
+        sock.sendall(headers)
+        if stream.readline() != b"HTTP/1.1 100 Continue\r\n" or stream.readline() != b"\r\n":
+            raise RuntimeError("等待正文前缺少 100 Continue")
+        sock.sendall(b"view=photoGET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        for page in ("picture.html", "judge.html"):
+            if stream.readline() != b"HTTP/1.1 200 OK\r\n":
+                raise RuntimeError("100 之后的最终响应或长连接状态错误")
+            length = int(http.client.parse_headers(stream)["Content-Length"])
+            if stream.read(length) != (ASSETS / page).read_bytes():
+                raise RuntimeError("100 之后的响应正文不完整")
+        if stream.read(1):
+            raise RuntimeError("出现多余的最终响应")
+
+    # 直接读取首个状态行，避免 HTTP 客户端自动跳过误发的中间响应。
+    for request, expected in ((headers.replace(b"10\r\n", b"65537\r\n"), 413),
+                              (headers.replace(b"100-CoNtInUe", b"unsupported"), 417)):
+        with socket.create_connection((HOST, port), timeout=2) as sock, sock.makefile("rb") as stream:
+            sock.sendall(request)
+            if not stream.readline().startswith(f"HTTP/1.1 {expected} ".encode()):
+                raise RuntimeError(f"Expect 请求应直接返回 {expected}")
+            fields = http.client.parse_headers(stream)
+            if len(stream.read()) != int(fields["Content-Length"]):
+                raise RuntimeError("Expect 错误响应长度或关闭状态异常")
+
+
+def check_linger(binary, actor, linger):
+    with server(binary, actor, 3, extra_args=("-o", str(linger))) as (proc, port), socket.socket() as slow:
+        # 就绪探测的对端关闭事件可能仍在队列中，先等它被回收。
+        slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        slow.settimeout(5)
+        time.sleep(.05)
+        baseline = fd_count(proc)
+        slow.connect((HOST, port))
+        slow.sendall(b"GET /frame.jpg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        reply = http.client.HTTPResponse(slow)
+        reply.begin()
+        if reply.status != 200:
+            raise RuntimeError("慢读图片请求失败")
+        start = time.monotonic()
+        get_page(port, "/", wait_close=True)
+        elapsed = time.monotonic() - start
+        if elapsed >= .65:
+            raise RuntimeError(f"慢读连接阻塞了其他请求 {elapsed:.3f}s")
+        if linger and fd_count(proc) <= baseline:
+            raise RuntimeError("开启延迟关闭后未保留慢读连接")
+        while fd_count(proc) != baseline:
+            if time.monotonic() - start > 2.5:
+                raise RuntimeError("延迟关闭后 fd 未按时回收")
+            time.sleep(.02)
+        if linger and time.monotonic() - start < .75:
+            raise RuntimeError("对端未关闭却提前结束延迟等待")
+        if reply.read() != (ASSETS / "frame.jpg").read_bytes() or slow.recv(1):
+            raise RuntimeError("延迟关闭导致正文丢失或连接未关闭")
+    print(f"actor={actor} linger={linger} 并行首页 {elapsed*1000:.2f} ms，慢读正文和回收通过", flush=True)
 
 
 def check_half_close(port):
@@ -210,10 +270,13 @@ def main():
             with server(binary, actor, mode) as (_, port):
                 check_keep_alive(port)
                 check_pipeline(port)
+                check_expect(port)
                 check_half_close(port)
                 check_download(port, "xxx.jpg", "image/jpeg")
                 check_download(port, "xxx.mp4", "video/mp4")
-            print(f"actor={actor} mode={mode} 长连接、连续请求、半关闭和完整下载通过", flush=True)
+            print(f"actor={actor} mode={mode} 长连接、100 Continue、半关闭和完整下载通过", flush=True)
+        for linger in (0, 1):
+            check_linger(binary, actor, linger)
         check_download_shutdown(binary, actor, False)
         check_download_shutdown(binary, actor, True)
     with tempfile.TemporaryDirectory() as empty:

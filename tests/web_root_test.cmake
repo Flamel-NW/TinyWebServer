@@ -1,0 +1,51 @@
+cmake_minimum_required(VERSION 3.16)
+
+# 在一次性目录中运行实际同步脚本，不改动项目页面和当前构建产物。
+string(RANDOM LENGTH 16 id)
+set(temp "${CMAKE_CURRENT_BINARY_DIR}/Testing/web-root-${id}")
+set(src "${temp}/src/build/root")
+set(dst "${temp}/out/root")
+file(MAKE_DIRECTORY "${src}" "${temp}/out")
+
+function(run_step verify should_pass)
+    execute_process(COMMAND "${CMAKE_COMMAND}" "-Dweb_source=${src}" "-Dweb_output=${dst}"
+        "-Dverify=${verify}" -P "${web_sync}" WORKING_DIRECTORY "${temp}/out"
+        RESULT_VARIABLE status ERROR_VARIABLE error)
+    if(should_pass AND NOT status EQUAL 0)
+        message(FATAL_ERROR "资源处理失败 ${error}")
+    elseif(NOT should_pass AND status EQUAL 0)
+        message(FATAL_ERROR "未发现缺失或过期的构建资源")
+    endif()
+endfunction()
+
+file(WRITE "${src}/judge.html" "one")
+file(WRITE "${src}/old.html" "rename")
+file(WRITE "${src}/obsolete.html" "delete")
+file(WRITE "${src}/custom.html" "original")
+run_step(OFF TRUE)
+run_step(ON TRUE)
+
+file(WRITE "${dst}/local.txt" "local")
+file(WRITE "${dst}/custom.html" "local override")
+file(WRITE "${src}/judge.html" "two")
+file(WRITE "${src}/nested/new page.txt" "new")
+file(RENAME "${src}/old.html" "${src}/renamed.html")
+file(REMOVE "${src}/obsolete.html" "${src}/custom.html")
+run_step(ON FALSE)
+run_step(OFF TRUE)
+run_step(ON TRUE)
+file(READ "${dst}/custom.html" custom)
+if(EXISTS "${dst}/old.html" OR EXISTS "${dst}/obsolete.html" OR
+   NOT EXISTS "${dst}/local.txt" OR NOT custom STREQUAL "local override")
+    message(FATAL_ERROR "未清理已废弃的资源或误删用户文件")
+endif()
+
+file(REMOVE "${dst}/nested/new page.txt")
+run_step(ON FALSE)
+run_step(OFF TRUE)
+run_step(ON TRUE)
+file(RENAME "${dst}" "${temp}/saved")
+run_step(ON FALSE)
+run_step(OFF TRUE)
+run_step(ON TRUE)
+file(REMOVE_RECURSE "${temp}")

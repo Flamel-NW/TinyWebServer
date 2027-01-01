@@ -38,16 +38,20 @@ add_executable(TinyWebServer
 target_include_directories(TinyWebServer PRIVATE server thread timer utils)
 target_link_libraries(TinyWebServer PRIVATE tiny_http tiny_config)
 
-# 以受版本控制的页面为准。保留源码目录下两份已有的 root/。
-set(web_root "${CMAKE_CURRENT_SOURCE_DIR}/build/root")
-if(NOT CMAKE_CURRENT_BINARY_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND
-   NOT "${CMAKE_CURRENT_BINARY_DIR}/root" STREQUAL web_root)
-    file(GLOB_RECURSE web_files CONFIGURE_DEPENDS "${web_root}/*")
-    set_property(TARGET TinyWebServer APPEND PROPERTY LINK_DEPENDS "${web_files}")
-    add_custom_command(TARGET TinyWebServer POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_directory "${web_root}" "$<TARGET_FILE_DIR:TinyWebServer>/root"
-        VERBATIM)
-endif()
+# 生成每个配置的实际输出路径，避免同步目标反向依赖可执行文件。
+set(web_sync "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sync_web_root.cmake")
+set(web_step "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/web-root-$<CONFIG>.cmake")
+file(GENERATE OUTPUT "${web_step}" CONTENT
+"set(web_source [==[${CMAKE_CURRENT_SOURCE_DIR}/build/root]==])
+set(web_output [==[$<TARGET_FILE_DIR:TinyWebServer>/root]==])
+include([==[${web_sync}]==])
+")
+# 每次构建都核对页面，资源增删和恢复不需要重新链接服务器。
+add_custom_target(web_resources
+    COMMAND "${CMAKE_COMMAND}" -P "${web_step}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    VERBATIM)
+add_dependencies(TinyWebServer web_resources)
 
 add_executable(migrate_users cgi-mysql/migrate_users.cc)
 target_link_libraries(migrate_users PRIVATE tiny_http)
@@ -88,11 +92,18 @@ if(BUILD_TESTING)
     add_executable(db_pool_test tests/db_pool_test.cc)
     target_link_libraries(db_pool_test PRIVATE tiny_http)
 
+    add_test(NAME web_root_contents COMMAND "${CMAKE_COMMAND}" -Dverify=ON -P "${web_step}")
+    add_test(NAME web_root_incremental COMMAND "${CMAKE_COMMAND}"
+        "-Dweb_sync=${web_sync}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/web_root_test.cmake")
+    set_tests_properties(web_root_contents web_root_incremental PROPERTIES TIMEOUT 30)
+
     add_executable(http_test tests/http_test.cc)
+    add_dependencies(http_test web_resources)
     target_link_libraries(http_test PRIVATE tiny_http)
     target_link_options(http_test PRIVATE "-Wl,--wrap=writev")
     add_test(NAME http_parser COMMAND http_test parser)
     add_test(NAME http_segmented_io COMMAND http_test io)
-    set_tests_properties(http_parser http_segmented_io PROPERTIES
-        TIMEOUT 10 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build")
+    add_test(NAME http_expect_continue COMMAND http_test expect)
+    set_tests_properties(http_parser http_segmented_io http_expect_continue PROPERTIES
+        TIMEOUT 10 WORKING_DIRECTORY "$<TARGET_FILE_DIR:TinyWebServer>")
 endif()

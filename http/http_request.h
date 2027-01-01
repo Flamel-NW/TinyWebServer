@@ -10,7 +10,7 @@ class HttpRequest {
 public:
     static constexpr size_t MAX_HEADERS = 16 * 1024;
     static constexpr size_t MAX_BODY = 64 * 1024;
-    enum class Result { Incomplete, Ready, Invalid, HeadersTooLarge, BodyTooLarge };
+    enum class Result { Incomplete, Continue, Ready, Invalid, HeadersTooLarge, BodyTooLarge, ExpectationFailed };
 
     Result parse(std::string_view input);
     size_t size() const { return offset_ + content_length_; }
@@ -28,6 +28,7 @@ private:
     size_t content_length_ = 0;
     bool headers_done_ = false;
     bool has_length_ = false;
+    bool expect_continue_ = false;
     bool has_host_ = false;
     bool keep_alive_ = true;
     bool post_ = false;

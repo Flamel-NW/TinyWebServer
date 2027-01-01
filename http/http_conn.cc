@@ -129,6 +129,14 @@ HttpConn::Action HttpConn::process() {
     switch (result) {
         case HttpRequest::Result::Incomplete:
             return eof_ ? error(400, "Bad Request") : Action::Read;
+        case HttpRequest::Result::Continue:
+            if (eof_)
+                return error(400, "Bad Request");
+            response_ = "HTTP/1.1 100 Continue\r\n\r\n";
+            writing_continue_ = true;
+            return prepare_write();
+        case HttpRequest::Result::ExpectationFailed:
+            return error(417, "Expectation Failed");
         case HttpRequest::Result::Invalid:
             return error(400, "Bad Request");
         case HttpRequest::Result::HeadersTooLarge:
@@ -286,9 +294,14 @@ HttpConn::Action HttpConn::write() {
         }
     }
 
+    if (writing_continue_) {
+        // 中间响应也可能短写。全部写完后保留当前请求、正文偏移和输入缓冲区。
+        writing_continue_ = false;
+        return Action::Read;
+    }
     unmap();
     if (!keep_alive_)
-        return Action::Close;
+        return Action::Finish;
 
     input_.erase(0, request_.size());
     request_ = HttpRequest{};
