@@ -8,6 +8,7 @@ import fcntl
 import http.client
 import os
 from pathlib import Path
+import re
 import resource
 import select
 import secrets
@@ -600,7 +601,9 @@ def check_accept_retry(binary, work, actor, mode, async_log):
                 deadline = time.monotonic() + 2
                 while True:
                     logs = "".join(path.read_text() for path in logdir.glob("*ServerLog*"))
-                    if "total=3 " in logs:
+                    # 上报线程可能合并多次重试，累计数可以跳过 3。
+                    counts = re.findall(r"total=(\d+) ", logs)
+                    if counts and int(counts[-1]) >= 3:
                         break
                     require(time.monotonic() < deadline, "未观察到接入失败退避")
                     time.sleep(.01)
@@ -610,7 +613,15 @@ def check_accept_retry(binary, work, actor, mode, async_log):
                 reply.begin()
                 require(reply.status == 200 and reply.read() == (ASSETS / "judge.html").read_bytes(),
                         "监听恢复后首页响应异常")
-    require(f"Listener error {errno.EMFILE}," in logs and "retry in 40 ms" in logs, "错误码或退避时间错误")
+    logs = "".join(path.read_text() for path in sorted(logdir.glob("*ServerLog*")))
+    reported = 0
+    for code, delay, count, total in re.findall(
+            r"Listener error (\d+), retry in (\d+) ms, count=(\d+) total=(\d+) ", logs):
+        reported += int(count)
+        require(int(total) == reported and int(count) > 0, "监听失败合并计数错误")
+        expected = min(10 * 2 ** min(reported - 1, 5), 250)
+        require(int(code) == errno.EMFILE and int(delay) == expected, "错误码或退避时间错误")
+    require(reported >= 3, "接入重试日志不完整")
     print(f"actor={actor} mode={mode} 接入失败退避、重挂和单连接恢复通过", flush=True)
 
 
