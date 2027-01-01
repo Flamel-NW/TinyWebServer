@@ -36,7 +36,8 @@ public:
     void init(int sockfd, const DocumentRoot& root, bool trig_mode, UserStore* users = nullptr);
     bool read_once(bool half_closed = false);
     Action process();
-    Action write();
+    // 事件循环代为续写时只做一次非阻塞写，剩余数据等待下一次可写通知。
+    Action write(bool single_write = false);
     // 事件循环可在任务执行中请求关闭。仅在没有在途任务时查询待写字节。
     void stop_keep_alive() { close_after_response_ = true; }
     bool has_pending_write() const { return bytes_unsent_ != 0; }

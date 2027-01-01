@@ -15,8 +15,9 @@
 class ThreadPool {
 public:
     using Job = std::function<void()>;
+    static constexpr size_t default_capacity = 10000;
 
-    explicit ThreadPool(int thread_count, size_t max_requests = 10000)
+    explicit ThreadPool(int thread_count, size_t max_requests = default_capacity)
         : max_requests_(max_requests) {
         if (thread_count <= 0 || max_requests == 0)
             throw std::invalid_argument("invalid thread pool size");

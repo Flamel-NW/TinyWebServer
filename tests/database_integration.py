@@ -434,6 +434,59 @@ def check_slow_registrations(binary, actor, stopping):
           flush=True)
 
 
+def check_queue_write(binary, stopping):
+    # 单个工作线程、一个排队位置。先让视频进入等待可写，再用慢注册占住工作线程。
+    sql("CREATE TRIGGER hold_insert BEFORE INSERT ON user FOR EACH ROW "
+        "DO SLEEP(IF(GET_LOCK('tws_inserting', 0), 1, 0))")
+    try:
+        with server(binary.with_name("queue_write_test"), 1, 3, extra_args=("-t", "1", "-c", "1")) as (proc, port), \
+                ThreadPoolExecutor(max_workers=1) as pool, ExitStack() as stack:
+            def connect():
+                return stack.enter_context(socket.create_connection((HOST, port), timeout=6))
+
+            idle = connect()
+            video = connect()
+            video.sendall(b"GET /xxx.mp4 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            stream = stack.enter_context(video.makefile("rb"))
+            require(stream.readline() == b"HTTP/1.1 200 OK\r\n", "视频未开始传输")
+            path = ASSETS / "xxx.mp4"
+            require(int(http.client.parse_headers(stream)["Content-Length"]) == path.stat().st_size,
+                    "视频长度异常")
+
+            registration = pool.submit(post, port, secrets.token_hex(8), secrets.token_hex(16), True)
+            deadline = time.monotonic() + 5
+            while sql("SELECT IS_USED_LOCK('tws_inserting') IS NOT NULL") != "1":
+                require(not registration.done() and time.monotonic() < deadline, "未观察到慢注册")
+                time.sleep(.01)
+
+            # 两个首页请求中一个排队，另一个立即收到 503，不假设 epoll 的投递顺序。
+            homes = [connect(), connect()]
+            for sock in homes:
+                sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            ready, _, _ = select.select(homes, [], [], 3)
+            require(len(ready) == 1, "未观察到队满拒绝")
+            with http.client.HTTPResponse(ready[0]) as busy:
+                busy.begin()
+                require(busy.status == 503 and not busy.read(), "新任务未返回 503")
+            homes.remove(ready[0])
+            if stopping:
+                proc.terminate()
+                require(not idle.recv(1), "未开始停机排空")
+            require(not registration.done(), "续写前工作线程已空闲")
+            with path.open("rb") as src:
+                while chunk := src.read(65536):
+                    require(stream.read(len(chunk)) == chunk, "Reactor 队满时视频被截断")
+            require(not stream.read(1), "视频响应后存在额外数据")
+            require(registration.result(timeout=5) == "log", "慢注册响应异常")
+            with http.client.HTTPResponse(homes[0]) as queued:
+                queued.begin()
+                require(queued.status == 200 and queued.read() == (ASSETS / "judge.html").read_bytes(),
+                        "已排队的首页请求未完成")
+    finally:
+        sql("DROP TRIGGER hold_insert")
+    print(f"Reactor 队满 stopping={stopping} 新任务拒绝、续写及排队请求通过", flush=True)
+
+
 def check_log_shutdown(binary, work, actor, async_log):
     logdir = work / f"concurrent-logs-{actor}-{async_log}"
     logdir.mkdir()
@@ -703,6 +756,8 @@ def main():
                 for async_log in (0, 1):
                     check_log_shutdown(binary, work, actor, async_log)
             if args.full:
+                for stopping in (False, True):
+                    check_queue_write(binary, stopping)
                 for async_log in (0, 1):
                     check_file_size_limit(binary, work, async_log)
                     for actor in (0, 1):

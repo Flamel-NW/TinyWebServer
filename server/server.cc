@@ -26,7 +26,7 @@ constexpr auto linger_timeout = chrono::seconds(1);
 constexpr auto drain_timeout = chrono::seconds(5);
 }
 
-Server::Server(const Config& config, const sigset_t& stop_signals)
+Server::Server(const Config& config, const sigset_t& stop_signals, size_t queue_capacity)
     : port_(config.port), opt_linger_(config.opt_linger),
       listenfd_trig_mode_(config.trig_mode & 2), connfd_trig_mode_(config.trig_mode & 1),
       actor_pattern_(config.actor_pattern), root_(config.root_dir),
@@ -40,7 +40,7 @@ Server::Server(const Config& config, const sigset_t& stop_signals)
 
     if (!config.close_log)
         listener_log_.emplace();
-    thread_pool_ = make_unique<ThreadPool>(config.thread_pool_size);
+    thread_pool_ = make_unique<ThreadPool>(config.thread_pool_size, queue_capacity);
 }
 
 Server::~Server() {
@@ -328,8 +328,12 @@ void Server::submit(uint64_t id, HttpConn::Action operation, bool half_closed) {
     });
     if (!accepted) {
         conn.task.finish();
-        if (operation != HttpConn::Action::Write)
-            Utils::send_busy(conn.fd);
+        if (operation == HttpConn::Action::Write) {
+            // 已开始的响应不能改发 503。队满时由事件循环推进一次，短写后重挂 EPOLLOUT。
+            apply_result(id, http->write(/*single_write=*/true));
+            return;
+        }
+        Utils::send_busy(conn.fd);
         close_conn(id);
     }
 }

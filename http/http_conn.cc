@@ -279,7 +279,7 @@ void HttpConn::unmap() {
     }
 }
 
-HttpConn::Action HttpConn::write() {
+HttpConn::Action HttpConn::write(bool single_write) {
     while (bytes_unsent_ > 0) {
         ssize_t written = writev(sockfd_, iv_, iv_count_);
         if (written < 0 && errno == EINTR)
@@ -297,6 +297,8 @@ HttpConn::Action HttpConn::write() {
             iv_[i].iov_len -= n;
             written -= n;
         }
+        if (single_write && bytes_unsent_)
+            return Action::Write;
     }
 
     if (writing_continue_) {

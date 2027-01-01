@@ -27,7 +27,8 @@ public:
         TIMESLOT = 5
     };
 
-    Server(const Config& config, const sigset_t& stop_signals);
+    Server(const Config& config, const sigset_t& stop_signals,
+           std::size_t queue_capacity = ThreadPool::default_capacity);
     ~Server();
 
     void event_listen();
