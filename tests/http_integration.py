@@ -242,6 +242,35 @@ def check_file_status(binary):
                 conn.close()
 
 
+def check_withdrawn_page(binary):
+    with tempfile.TemporaryDirectory() as work:
+        src = Path(work) / "src/build/root"
+        dst = Path(work) / "output/root"
+        src.mkdir(parents=True)
+        (src / "judge.html").write_bytes((ASSETS / "judge.html").read_bytes())
+        (src / "judge.html").chmod(0o644)
+        sync = [f"-Dweb_source={src}", f"-Dweb_output={dst}",
+                "-P", ROOT.parent / "cmake/sync_web_root.cmake"]
+        subprocess.run(["cmake", *sync], cwd=work, check=True, timeout=10)
+        (dst / "zzz").mkdir()
+        (src / "added.html").write_bytes(b"withdrawn")
+        (src / "zzz").write_bytes(b"conflict")
+        failed = subprocess.run(["cmake", *sync], cwd=work, capture_output=True, timeout=10)
+        if failed.returncode == 0 or b"zzz" not in failed.stderr:
+            raise RuntimeError("未触发静态资源路径冲突")
+        (src / "added.html").unlink()
+        (src / "zzz").unlink()
+        subprocess.run(["cmake", *sync], cwd=work, check=True, timeout=10)
+        subprocess.run(["cmake", "-Dverify=ON", *sync], cwd=work, check=True, timeout=10)
+        with server(binary, 1, 3, work, ("-r", str(dst))) as (_, port):
+            with closing(http.client.HTTPConnection(HOST, port, timeout=5)) as conn:
+                check_page(conn, "/", "judge.html")
+                conn.request("GET", "/added.html")
+                if conn.getresponse().status != 404:
+                    raise RuntimeError("同步失败后撤回的页面仍可访问")
+    print("同步失败并撤回后首页正文正确，/added.html 返回 404", flush=True)
+
+
 def check_accounts(binary):
     name = "测试 " + secrets.token_hex(5)
     password = secrets.token_hex(8) + "+&='"
@@ -309,6 +338,7 @@ def main():
         if result.returncode != 1 or b"missing" not in result.stderr:
             raise RuntimeError("无效资源目录未被拒绝")
     check_file_status(binary)
+    check_withdrawn_page(binary)
     print("独立目录启动、-r、嵌套目录、4096 字节边界、403、空文件通过", flush=True)
     if args.accounts:
         check_accounts(binary)
