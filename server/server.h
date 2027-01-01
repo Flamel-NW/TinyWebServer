@@ -7,6 +7,7 @@
 #include "timer.h"
 #include "user_store.h"
 
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -49,6 +50,8 @@ private:
         HttpConn::Action action;
     };
 
+    bool register_listener();
+    void schedule_accept_retry(int error);
     void accept_client_data();
     void begin_drain();
     void discard_input(uint64_t id, Connection& conn);
@@ -77,6 +80,8 @@ private:
     uint64_t next_id_ = FIRST_CLIENT;
     std::unordered_map<uint64_t, Connection> connections_;
     TimerList timers_;
+    TimerUtil accept_retry_{LISTENER, {}};
+    std::chrono::milliseconds accept_backoff_{};
     std::optional<TimerUtil::Clock::time_point> drain_deadline_;
     std::mutex completion_mutex_;
     std::deque<Completion> completions_;

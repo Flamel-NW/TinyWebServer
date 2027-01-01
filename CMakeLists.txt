@@ -28,15 +28,16 @@ add_library(tiny_config STATIC config/config.cc)
 target_compile_features(tiny_config PUBLIC cxx_std_17)
 target_include_directories(tiny_config PUBLIC config)
 
-add_executable(TinyWebServer
-    main.cc
+add_library(tiny_server STATIC
     ./utils/utils.cc
     ./server/server.cc
     ./timer/timer.cc
 )
+target_include_directories(tiny_server PUBLIC server thread timer utils)
+target_link_libraries(tiny_server PUBLIC tiny_http tiny_config)
 
-target_include_directories(TinyWebServer PRIVATE server thread timer utils)
-target_link_libraries(TinyWebServer PRIVATE tiny_http tiny_config)
+add_executable(TinyWebServer main.cc)
+target_link_libraries(TinyWebServer PRIVATE tiny_server)
 
 # 生成每个配置的实际输出路径，避免同步目标反向依赖可执行文件。
 set(web_sync "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sync_web_root.cmake")
@@ -99,6 +100,11 @@ if(BUILD_TESTING)
     # 需要独立的真实 MySQL 实例，由 tests/database_integration.py 运行。
     add_executable(db_pool_test tests/db_pool_test.cc)
     target_link_libraries(db_pool_test PRIVATE tiny_http)
+    add_executable(accept_retry_test main.cc tests/accept_retry_test.cc)
+    target_link_libraries(accept_retry_test PRIVATE tiny_server)
+    target_link_options(accept_retry_test PRIVATE
+        "-Wl,--wrap=accept4" "-Wl,--wrap=epoll_wait" "-Wl,--wrap=epoll_ctl")
+    add_dependencies(accept_retry_test web_resources)
     add_executable(migration_commit_test cgi-mysql/migrate_users.cc tests/migration_commit_test.cc)
     target_link_libraries(migration_commit_test PRIVATE tiny_http)
     target_link_options(migration_commit_test PRIVATE "-Wl,--wrap=mysql_commit")

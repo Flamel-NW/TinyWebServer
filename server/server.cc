@@ -3,6 +3,7 @@
 #include "log.h"
 #include "utils.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <netinet/in.h>
 #include <sys/eventfd.h>
@@ -86,12 +87,24 @@ void Server::event_listen() {
     check_system(epollfd_ >= 0, "epoll_create1");
     completion_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     check_system(completion_fd_ >= 0, "eventfd");
+    check_system(register_listener(), "epoll listener");
+    check_system(Utils::add_fd(epollfd_, signal_fd_, STOP_SIGNAL, EPOLLIN), "epoll signalfd");
+    check_system(Utils::add_fd(epollfd_, completion_fd_, COMPLETIONS, EPOLLIN), "epoll eventfd");
+}
+
+bool Server::register_listener() {
     uint32_t events = EPOLLIN;
     if (listenfd_trig_mode_)
         events |= EPOLLET;
-    check_system(Utils::add_fd(epollfd_, listenfd_, LISTENER, events), "epoll listener");
-    check_system(Utils::add_fd(epollfd_, signal_fd_, STOP_SIGNAL, EPOLLIN), "epoll signalfd");
-    check_system(Utils::add_fd(epollfd_, completion_fd_, COMPLETIONS, EPOLLIN), "epoll eventfd");
+    return Utils::add_fd(epollfd_, listenfd_, LISTENER, events);
+}
+
+void Server::schedule_accept_retry(int error) {
+    // 监听套接字已移出 epoll，复用单调时钟定时器，等待期间仍处理其他连接。
+    accept_backoff_ = clamp(accept_backoff_ * 2, chrono::milliseconds(10), chrono::milliseconds(250));
+    accept_retry_.expire = TimerUtil::Clock::now() + accept_backoff_;
+    timers_.add_timer(&accept_retry_);
+    LOG_ERROR("Listener error %d, retry in %ld ms", error, static_cast<long>(accept_backoff_.count()));
 }
 
 void Server::event_loop() {
@@ -131,6 +144,16 @@ void Server::event_loop() {
 
         now = TimerUtil::Clock::now();
         while (auto* timer = timers_.pop_expired(now)) {
+            if (timer == &accept_retry_) {
+                // ADD 会重新检查就绪状态，ET 队列中原有的连接无需等下一次接入。
+                if (!register_listener()) {
+                    const int error = errno;
+                    if (error != ENOMEM && error != ENOSPC)
+                        throw system_error(error, generic_category(), "resume epoll listener");
+                    schedule_accept_retry(error);
+                }
+                continue;
+            }
             auto& task = connections_.at(timer->id).task;
             if (task.pending()) {
                 // 已领取的任务从实际开始时计时，排队时间不占用执行预算。
@@ -148,6 +171,7 @@ void Server::event_loop() {
 
 void Server::begin_drain() {
     drain_deadline_ = TimerUtil::Clock::now() + drain_timeout;
+    timers_.del_timer(&accept_retry_);
     close(listenfd_);
     listenfd_ = -1;
     // 只排空已经派发的请求和等可写的响应。空闲或仍在等待读取的连接直接关闭。
@@ -179,12 +203,19 @@ void Server::accept_client_data() {
     for (;;) {
         int fd = accept4(listenfd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0) {
-            if (errno == EINTR || errno == ECONNABORTED)
+            const int error = errno;
+            if (error == EINTR || error == ECONNABORTED)
                 continue;
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
-                LOG_ERROR("Accept error: errno is %d", errno);
+            if (error == EAGAIN || error == EWOULDBLOCK) {
+                accept_backoff_ = {};
+                return;
+            }
+            // EMFILE、ENFILE、ENOBUFS、ENOMEM 等错误未读尽队列。暂停监听也避免 LT 忙等。
+            check_system(epoll_ctl(epollfd_, EPOLL_CTL_DEL, listenfd_, nullptr) == 0, "pause epoll listener");
+            schedule_accept_retry(error);
             return;
         }
+        accept_backoff_ = {};
 
         // 每次接入分配新编号，避免旧的 epoll 事件或任务命中复用的 fd。
         if (connections_.size() >= MAX_FD) {

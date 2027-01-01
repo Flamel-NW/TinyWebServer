@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
+import errno
 import fcntl
 import http.client
 import os
@@ -475,6 +476,73 @@ def check_signal_during_log_drain(binary, work):
     print("异步日志排空期间重复 SIGTERM 和记录核对通过", flush=True)
 
 
+@contextmanager
+def accept_server(binary, actor, mode, errors, extra_args=(), rearm=()):
+    with tempfile.TemporaryDirectory(prefix="tws-accept-") as temp:
+        work = Path(temp)
+        # 第一条连接供 server() 探测就绪。0 表示正常接入，其他值为模拟的 errno。
+        (work / "accept.steps").write_text(" ".join(map(str, [0, *errors])))
+        (work / "rearm.steps").write_text(" ".join(map(str, rearm)))
+        with server(binary.with_name("accept_retry_test"), actor, mode, work, extra_args) as (proc, port):
+            yield proc, port, work / "accept.attempts"
+
+
+def request_home(sock, keep_alive=False):
+    connection = b"keep-alive" if keep_alive else b"close"
+    sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: " + connection + b"\r\n\r\n")
+    with http.client.HTTPResponse(sock) as reply:
+        reply.begin()
+        require(reply.status == 200 and reply.read() == (ASSETS / "judge.html").read_bytes(),
+                "监听恢复后首页响应异常")
+
+
+def check_accept_retry(binary, actor):
+    for mode in range(4):
+        with accept_server(binary, actor, mode, [errno.EMFILE]) as (_, port, trace):
+            # 只建立这一条业务连接，不能用第二条连接唤醒 ET 监听。
+            with socket.create_connection((HOST, port), timeout=.5) as client:
+                request_home(client)
+            require(len(trace.read_text().splitlines()) == 1, "未按预期触发单次接入失败")
+
+    errors = [errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM, errno.EMFILE]
+    rearm = [errno.ENOMEM, errno.ENOSPC]
+    for mode in (0, 3):
+        with accept_server(binary, actor, mode, errors, rearm=rearm) as (_, port, trace):
+            with socket.create_connection((HOST, port), timeout=3) as client:
+                request_home(client)
+            attempts = [tuple(map(int, line.split())) for line in trace.read_text().splitlines()]
+            require([item[2] for item in attempts] == [errors[0], *rearm, *errors[1:]],
+                    "未覆盖全部临时接入和监听重挂错误")
+            for first, second, delay in zip(attempts, attempts[1:], (10, 20, 40, 80, 160, 250)):
+                require(second[0] - first[0] >= delay - 1, "接入失败后未按退避时间重试")
+            require(attempts[-1][1] - attempts[0][1] < 32, "监听暂停期间 epoll 忙等")
+    print(f"actor={actor} 四种触发模式单连接恢复、连续接入错误退避及 epoll 等待次数通过", flush=True)
+
+
+def check_accept_shutdown(binary, actor):
+    # 保持一条长连接，在另一条连接连续接入失败期间继续请求首页。
+    errors = [0] + [errno.EMFILE] * 32
+    with accept_server(binary, actor, 3, errors, ("-o", "1")) as (proc, port, trace), \
+            socket.create_connection((HOST, port), timeout=3) as active:
+        request_home(active, keep_alive=True)
+        with socket.create_connection((HOST, port), timeout=3) as pending:
+            pending.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            deadline = time.monotonic() + 3
+            while not trace.exists() or len(trace.read_text().splitlines()) < 6:
+                require(proc.poll() is None and time.monotonic() < deadline, "未进入监听退避")
+                time.sleep(.01)
+            request_home(active)
+            require(active.recv(1) == b"", "未进入延迟关闭阶段")
+            # 保持对端写方向打开，让排空阶段跨过原定重试时间。
+            before = trace.read_text()
+            start = time.monotonic()
+            proc.terminate()
+            require(proc.wait(timeout=3) == 0 and time.monotonic() - start > .5,
+                    "接入退避期间停机未正常排空")
+            require(trace.read_text() == before, "停机后仍在尝试接入")
+    print(f"actor={actor} 监听退避期间长连接服务、停机取消重试及延迟关闭通过", flush=True)
+
+
 def check_recovery(binary, work, db):
     name, password = secrets.token_hex(8), secrets.token_hex()
     with server(binary, 1, 3, extra_args=("-c", "1")) as (_, port):
@@ -513,6 +581,8 @@ def main():
             check_migration_stream(binary)
             check_migration(binary)
             for actor in (0, 1):
+                check_accept_retry(binary, actor)
+                check_accept_shutdown(binary, actor)
                 check_registration(binary, work, actor, db_password)
                 check_account_shutdown(binary, actor)
                 if args.full:
