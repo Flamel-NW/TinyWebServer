@@ -163,26 +163,37 @@ def check_download(port, filename, mime):
         conn.close()
 
 
-def check_download_shutdown(binary, actor, stalled):
-    with server(binary, actor, 3) as (proc, port), \
-            socket.create_connection((HOST, port), timeout=8) as sock, sock.makefile("rb") as stream, \
+def check_download_shutdown(binary, actor, *, stalled=False, late=False, mode=3, linger=0,
+                            second=b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"):
+    with server(binary, actor, mode, extra_args=("-o", str(linger))) as (proc, port), \
+            socket.socket() as sock, sock.makefile("rb") as stream, \
             closing(http.client.HTTPConnection(HOST, port, timeout=3)) as idle:
         check_page(idle, "/", "judge.html")
+        sock.settimeout(8)
+        if late:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+        sock.connect((HOST, port))
         # 只读取响应头，留足够大的正文迫使服务器等待 EPOLLOUT。
-        sock.sendall(b"GET /xxx.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                     b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        first = b"GET /xxx.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        sock.sendall(first if late else first + second)
         if stream.readline() != b"HTTP/1.1 200 OK\r\n":
             raise RuntimeError("停机下载响应头异常")
         length = int(http.client.parse_headers(stream)["Content-Length"])
         path = ASSETS / "xxx.mp4"
         if length != path.stat().st_size:
             raise RuntimeError("停机下载长度异常")
+        if late:
+            # 此时服务正在写第一个响应，第二条请求还在内核接收缓冲区。
+            sock.sendall(second)
+            time.sleep(.04)
         start = time.monotonic()
         proc.send_signal(signal.SIGINT if stalled else signal.SIGTERM)
         if idle.sock is None or idle.sock.recv(1):
             raise RuntimeError("停机未关闭空闲连接")
         if stalled:
-            if proc.wait(timeout=8) != 0 or not 4.5 <= time.monotonic() - start <= 8:
+            time.sleep(2)
+            proc.terminate()
+            if proc.wait(timeout=8) != 0 or not 4.5 <= time.monotonic() - start <= 6.5:
                 raise RuntimeError("未按排空期限停止慢读连接")
         else:
             with path.open("rb") as src:
@@ -191,7 +202,8 @@ def check_download_shutdown(binary, actor, stalled):
                         raise RuntimeError("停机丢失尚未写完的正文")
             if stream.read(1) or proc.wait(timeout=3) != 0:
                 raise RuntimeError("停机后仍派发流水线请求或未及时退出")
-    print(f"actor={actor} 停机下载 stalled={stalled} 通过", flush=True)
+    print(f"actor={actor} mode={mode} linger={linger} 停机下载 stalled={stalled} late={late} 通过",
+          flush=True)
 
 
 def check_file_status(binary):
@@ -234,11 +246,18 @@ def check_accounts(binary):
     name = "测试 " + secrets.token_hex(5)
     password = secrets.token_hex(8) + "+&='"
     form = {"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
+    registration = urlencode({"password": password, "user": name}).encode()
+    # 晚到的注册不能落库，否则下面首次正常注册会返回重名页。追加正文以覆盖多轮丢弃输入。
+    pending = (b"POST /3CGISQL.cgi HTTP/1.1\r\nHost: localhost\r\n"
+               b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " +
+               str(len(registration)).encode() + b"\r\n\r\n" + registration +
+               b"POST /5 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n" + b"x" * 65536)
+    for actor in (0, 1):
+        check_download_shutdown(binary, actor, late=True, second=pending)
     with server(binary, 0, 0) as (_, port):
         conn = http.client.HTTPConnection(HOST, port, timeout=5)
         try:
-            check_page(conn, "/3CGISQL.cgi", "log.html",
-                       urlencode({"password": password, "user": name}), form)
+            check_page(conn, "/3CGISQL.cgi", "log.html", registration, form)
         finally:
             conn.close()
     with server(binary, 1, 3) as (_, port):
@@ -277,8 +296,11 @@ def main():
             print(f"actor={actor} mode={mode} 长连接、100 Continue、半关闭和完整下载通过", flush=True)
         for linger in (0, 1):
             check_linger(binary, actor, linger)
-        check_download_shutdown(binary, actor, False)
-        check_download_shutdown(binary, actor, True)
+        check_download_shutdown(binary, actor)
+        check_download_shutdown(binary, actor, stalled=True)
+        for mode in (0, 3):
+            for linger in (0, 1):
+                check_download_shutdown(binary, actor, late=True, mode=mode, linger=linger)
     with tempfile.TemporaryDirectory() as empty:
         # 工作目录没有 root/，默认资源应随二进制一起部署。
         with server(binary, 1, 3, empty) as (_, port):

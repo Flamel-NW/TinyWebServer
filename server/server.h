@@ -2,6 +2,7 @@
 #define SERVER_H
 
 #include "http_conn.h"
+#include "request_task.h"
 #include "thread_pool.h"
 #include "timer.h"
 #include "user_store.h"
@@ -24,7 +25,7 @@ public:
         TIMESLOT = 5
     };
 
-    explicit Server(const Config& config);
+    Server(const Config& config, const sigset_t& stop_signals);
     ~Server();
 
     void event_listen();
@@ -33,12 +34,12 @@ public:
 private:
     enum : uint64_t { LISTENER, STOP_SIGNAL, COMPLETIONS, FIRST_CLIENT };
 
-    // 事件循环独占连接表。任务在途时主线程只可设置 http 的原子关闭标志。
+    // 事件循环独占连接表。与工作线程共享任务状态和 http 的原子关闭标志。
     struct Connection {
         int fd;
         HttpConn http;
         TimerUtil timer;
-        bool pending = false;
+        RequestTask task;
         bool lingering = false;
         bool closing = false;
     };
@@ -50,13 +51,14 @@ private:
 
     void accept_client_data();
     void begin_drain();
+    void discard_input(uint64_t id, Connection& conn);
     void dispatch(uint64_t id, uint32_t events);
     void submit(uint64_t id, HttpConn::Action operation, bool half_closed = false);
     void post_completion(Completion result);
     void handle_completions();
     void apply_result(uint64_t id, HttpConn::Action action);
     void close_conn(uint64_t id);
-    void delay_timer(TimerUtil& timer);
+    void delay_timer(TimerUtil& timer, TimerUtil::Clock::duration timeout);
     uint32_t client_events(uint32_t events) const;
 
     const int port_;
@@ -70,7 +72,6 @@ private:
     int epollfd_ = -1;
     int signal_fd_ = -1;
     int completion_fd_ = -1;
-    sigset_t old_mask_;
     epoll_event events_[MAX_EVENT_NUMBER];
 
     uint64_t next_id_ = FIRST_CLIENT;

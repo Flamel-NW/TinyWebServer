@@ -19,25 +19,18 @@ void check_system(bool ok, const char* operation) {
 }
 
 constexpr auto idle_timeout = chrono::seconds(3 * Server::TIMESLOT);
+constexpr auto queue_timeout = chrono::seconds(15);
+constexpr auto execution_timeout = chrono::seconds(15);
 constexpr auto linger_timeout = chrono::seconds(1);
 constexpr auto drain_timeout = chrono::seconds(5);
 }
 
-Server::Server(const Config& config)
+Server::Server(const Config& config, const sigset_t& stop_signals)
     : port_(config.port), opt_linger_(config.opt_linger),
       listenfd_trig_mode_(config.trig_mode & 2), connfd_trig_mode_(config.trig_mode & 1),
       actor_pattern_(config.actor_pattern), root_(config.root_dir),
       db_pool_(config.conn_pool_size), users_(db_pool_) {
-    // 在创建任何线程之前屏蔽停机信号，统一交给 epoll 处理。
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGTERM);
-    sigaddset(&mask, SIGINT);
-    int err = pthread_sigmask(SIG_BLOCK, &mask, &old_mask_);
-    if (err)
-        throw system_error(err, generic_category(), "pthread_sigmask");
-    signal(SIGPIPE, SIG_IGN);
-    signal_fd_ = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    signal_fd_ = signalfd(-1, &stop_signals, SFD_NONBLOCK | SFD_CLOEXEC);
     check_system(signal_fd_ >= 0, "signalfd");
 
     if (!Log::get_instance()->init("./ServerLog", config.close_log, 2000, 800000,
@@ -59,11 +52,11 @@ Server::~Server() {
     // 工作线程最后一次投递完成结果前，连接、完成队列和 eventfd 均须有效。
     db_pool_.shutdown();
     thread_pool_->shutdown();
-    // 所有日志生产者退出后再排空队列，恢复信号掩码前回收写线程。
+    // 所有日志生产者退出后再排空队列并回收写线程。
     Log::get_instance()->shutdown();
     while (!connections_.empty()) {
         auto it = connections_.begin();
-        it->second.pending = false; // 所有任务已结束，丢弃未消费的结果。
+        it->second.task.finish(); // 所有任务已结束，丢弃未消费的结果。
         close_conn(it->first);
     }
 
@@ -72,7 +65,6 @@ Server::~Server() {
     if (epollfd_ >= 0)
         close(epollfd_);
     close(signal_fd_);
-    pthread_sigmask(SIG_SETMASK, &old_mask_, nullptr);
 }
 
 void Server::event_listen() {
@@ -105,13 +97,13 @@ void Server::event_listen() {
 void Server::event_loop() {
     for (;;) {
         auto now = TimerUtil::Clock::now();
-        int timeout;
+        int timeout = timers_.wait_ms(now);
         if (drain_deadline_) {
             if (connections_.empty() || now >= *drain_deadline_)
                 return;
-            timeout = chrono::ceil<chrono::milliseconds>(*drain_deadline_ - now).count();
-        } else {
-            timeout = timers_.wait_ms(now);
+            const int remaining = chrono::ceil<chrono::milliseconds>(*drain_deadline_ - now).count();
+            if (timeout < 0 || timeout > remaining)
+                timeout = remaining;
         }
         int number = epoll_wait(epollfd_, events_, MAX_EVENT_NUMBER, timeout);
         if (number < 0 && errno == EINTR)
@@ -137,11 +129,20 @@ void Server::event_loop() {
             }
         }
 
-        if (drain_deadline_)
-            continue;
         now = TimerUtil::Clock::now();
-        while (auto* timer = timers_.pop_expired(now))
+        while (auto* timer = timers_.pop_expired(now)) {
+            auto& task = connections_.at(timer->id).task;
+            if (task.pending()) {
+                // 已领取的任务从实际开始时计时，排队时间不占用执行预算。
+                auto started = task.cancel_or_get_start();
+                if (started && *started + execution_timeout > now) {
+                    timer->expire = *started + execution_timeout;
+                    timers_.add_timer(timer);
+                    continue;
+                }
+            }
             close_conn(timer->id);
+        }
     }
 }
 
@@ -153,10 +154,15 @@ void Server::begin_drain() {
     for (auto it = connections_.begin(); it != connections_.end();) {
         auto current = it++;
         Connection& conn = current->second;
-        if (!conn.pending && !conn.http.has_pending_write())
+        if (conn.lingering)
+            continue;
+        if (!conn.task.pending() && !conn.http.has_pending_write()) {
             close_conn(current->first);
-        else
+        } else {
+            // 响应共用排空期限。半关闭后再单独限制等待对端 EOF 的时间。
+            timers_.del_timer(&conn.timer);
             conn.http.stop_keep_alive();
+        }
     }
 }
 
@@ -200,8 +206,8 @@ void Server::accept_client_data() {
     }
 }
 
-void Server::delay_timer(TimerUtil& timer) {
-    timer.expire = TimerUtil::Clock::now() + idle_timeout;
+void Server::delay_timer(TimerUtil& timer, TimerUtil::Clock::duration timeout) {
+    timer.expire = TimerUtil::Clock::now() + timeout;
     timers_.modify_timer(&timer);
 }
 
@@ -214,12 +220,12 @@ void Server::close_conn(uint64_t id) {
         conn.closing = true;
         epoll_ctl(epollfd_, EPOLL_CTL_DEL, conn.fd, nullptr);
         timers_.del_timer(&conn.timer);
-        if (conn.pending)
+        if (conn.task.pending())
             shutdown(conn.fd, SHUT_RDWR);
     }
 
     // 在途任务仍可能读写 fd 和映射，收到完成结果后才能销毁连接。
-    if (!conn.pending) {
+    if (!conn.task.pending()) {
         close(conn.fd);
         connections_.erase(it);
     }
@@ -227,10 +233,14 @@ void Server::close_conn(uint64_t id) {
 
 void Server::dispatch(uint64_t id, uint32_t events) {
     auto it = connections_.find(id);
-    if (it == connections_.end() || it->second.closing || it->second.pending)
+    if (it == connections_.end() || it->second.closing || it->second.task.pending())
         return;
     Connection& conn = it->second;
-    if (conn.lingering || (events & (EPOLLERR | EPOLLHUP))) {
+    if (conn.lingering) {
+        discard_input(id, conn);
+        return;
+    }
+    if (events & (EPOLLERR | EPOLLHUP)) {
         close_conn(id);
         return;
     }
@@ -240,8 +250,6 @@ void Server::dispatch(uint64_t id, uint32_t events) {
         close_conn(id);
         return;
     }
-    if (!drain_deadline_)
-        delay_timer(conn.timer);
     const bool half_closed = events & EPOLLRDHUP;
     // Proactor 在事件循环读写，Reactor 将非阻塞 I/O 一并交给工作线程。
     if (actor_pattern_) {
@@ -258,9 +266,15 @@ void Server::dispatch(uint64_t id, uint32_t events) {
 void Server::submit(uint64_t id, HttpConn::Action operation, bool half_closed) {
     Connection& conn = connections_.at(id);
     HttpConn* http = &conn.http;
-    conn.pending = true;
-    bool accepted = thread_pool_->append([this, id, http, operation, half_closed] {
+    if (!drain_deadline_)
+        delay_timer(conn.timer, queue_timeout);
+    conn.task.enqueue(drain_deadline_.value_or(conn.timer.expire));
+    bool accepted = thread_pool_->append([this, id, http, task = &conn.task, operation, half_closed] {
         HttpConn::Action action = HttpConn::Action::Close;
+        if (!task->try_start(TimerUtil::Clock::now())) {
+            post_completion({id, action});
+            return;
+        }
         try {
             if (operation == HttpConn::Action::Write)
                 action = http->write();
@@ -276,7 +290,7 @@ void Server::submit(uint64_t id, HttpConn::Action operation, bool half_closed) {
         post_completion({id, action});
     });
     if (!accepted) {
-        conn.pending = false;
+        conn.task.finish();
         if (operation != HttpConn::Action::Write)
             Utils::send_busy(conn.fd);
         close_conn(id);
@@ -304,10 +318,10 @@ void Server::handle_completions() {
     }
     for (const auto& result : ready) {
         auto it = connections_.find(result.id);
-        if (it == connections_.end() || !it->second.pending)
+        if (it == connections_.end() || !it->second.task.pending())
             continue;
         auto& conn = it->second;
-        conn.pending = false;
+        conn.task.finish();
         auto action = result.action;
         // Proactor 的首次非阻塞写仍由事件循环执行。
         if (!actor_pattern_ && !conn.closing && action == HttpConn::Action::Write)
@@ -318,29 +332,50 @@ void Server::handle_completions() {
 
 void Server::apply_result(uint64_t id, HttpConn::Action action) {
     Connection& conn = connections_.at(id);
-    // 停机时不再读取新请求，也不派发同一批数据中的下一条流水线请求。
-    if (conn.closing || action == HttpConn::Action::Close ||
-        (drain_deadline_ && action != HttpConn::Action::Write)) {
+    if (conn.closing || action == HttpConn::Action::Close) {
         close_conn(id);
         return;
     }
-    if (action == HttpConn::Action::Finish) {
-        // 最后一次 writev 已完成。关闭写方向，让对端读到 EOF，等待期间不再派发请求。
-        if (!opt_linger_ || shutdown(conn.fd, SHUT_WR) != 0 ||
-            !Utils::modify_fd(epollfd_, conn.fd, id, client_events(EPOLLRDHUP))) {
+    // 停机前已经生成的响应头可能仍允许复用。写完后即使返回 Read/Process 也不再派发。
+    if (action == HttpConn::Action::Finish || (drain_deadline_ && action != HttpConn::Action::Write)) {
+        if ((!drain_deadline_ && !opt_linger_) || shutdown(conn.fd, SHUT_WR) != 0) {
             close_conn(id);
             return;
         }
         conn.lingering = true;
-        conn.timer.expire = TimerUtil::Clock::now() + linger_timeout;
-        timers_.modify_timer(&conn.timer);
+        if (drain_deadline_) {
+            conn.timer.expire = TimerUtil::Clock::now() + linger_timeout;
+            timers_.add_timer(&conn.timer);
+        } else {
+            delay_timer(conn.timer, linger_timeout);
+        }
+        discard_input(id, conn);
         return;
     }
     if (action == HttpConn::Action::Process) {
         submit(id, action);
         return;
     }
+    if (!drain_deadline_)
+        delay_timer(conn.timer, idle_timeout);
     uint32_t event = action == HttpConn::Action::Read ? EPOLLIN : EPOLLOUT;
     if (!Utils::modify_fd(epollfd_, conn.fd, id, client_events(event)))
+        close_conn(id);
+}
+
+void Server::discard_input(uint64_t id, Connection& conn) {
+    // 带未读输入直接 close 可能复位 TCP，丢掉已经交给内核的响应尾部。
+    // 每轮最多读 64 KiB。重挂 ONESHOT 后即使在 ET 模式下也可继续处理剩余数据。
+    char buffer[8192];
+    for (int i = 0; i < 8; ++i) {
+        const auto count = recv(conn.fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (count > 0 || (count < 0 && errno == EINTR))
+            continue;
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        close_conn(id);
+        return;
+    }
+    if (!Utils::modify_fd(epollfd_, conn.fd, id, client_events(EPOLLIN)))
         close_conn(id);
 }

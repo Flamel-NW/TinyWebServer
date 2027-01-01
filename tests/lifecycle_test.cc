@@ -1,4 +1,5 @@
 #include "blocking_queue.h"
+#include "request_task.h"
 #include "thread_pool.h"
 #include "timer.h"
 
@@ -101,6 +102,37 @@ void test_pool_cancel() {
     check(finished == 1 && !cancelling.append([] {}));
 }
 
+void test_request_task() {
+    using namespace std::chrono;
+    RequestTask task;
+    const auto start = steady_clock::now();
+    const auto deadline = start + seconds(15);
+    check(!task.pending());
+    task.enqueue(deadline);
+    check(!task.try_start(deadline) && task.pending()); // 定时器尚未执行，领取时已到期
+    task.finish();
+
+    task.enqueue(deadline);
+    check(!task.cancel_or_get_start() && !task.try_start(start) && task.pending());
+    task.finish();
+
+    const auto claimed = deadline - milliseconds(1);
+    task.enqueue(deadline);
+    check(task.try_start(claimed) && task.cancel_or_get_start() == claimed);
+    task.finish();
+
+    // 模拟工作线程取到时间戳后与事件循环同时尝试转换状态。
+    for (int i = 0; i < 32; ++i) {
+        task.enqueue(deadline);
+        auto worker = std::async(std::launch::async, [&] { return task.try_start(claimed); });
+        auto running = task.cancel_or_get_start();
+        check(worker.get() == running.has_value());
+        check(!running || *running == claimed);
+        task.finish();
+    }
+    check(!task.pending());
+}
+
 void test_queue_shutdown() {
     BlockingQueue<int> queue(2);
     check(queue.push(1) && queue.push(2));
@@ -188,6 +220,8 @@ int main(int argc, char** argv) {
         test_pool();
     else if (argc == 2 && std::string(argv[1]) == "cancel")
         test_pool_cancel();
+    else if (argc == 2 && std::string(argv[1]) == "task")
+        test_request_task();
     else if (argc == 2 && std::string(argv[1]) == "queue")
         test_queue_shutdown();
     else if (argc == 2 && std::string(argv[1]) == "fifo")

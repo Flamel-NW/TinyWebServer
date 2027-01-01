@@ -2,11 +2,14 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+import fcntl
 import http.client
 import os
 from pathlib import Path
 import secrets
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,7 +17,7 @@ import threading
 import time
 from urllib.parse import quote_plus, urlencode
 
-from concurrency import HOST, ROOT, get_page, server
+from concurrency import HOST, ROOT, fd_count, get_page, server
 
 TESTS = Path(__file__).resolve().parent
 ASSETS = ROOT / "root"
@@ -250,6 +253,66 @@ def check_account_shutdown(binary, actor):
     print(f"actor={actor} SIGTERM 在途注册、等待借用、响应及落库通过", flush=True)
 
 
+def check_slow_registrations(binary, actor, stopping):
+    # 单个工作线程串行处理。一条 SQL 的耗时小于客户端超时，整批超过排队或停机期限。
+    count = 3 if stopping else 9
+    prefix = secrets.token_hex(10)
+    sql("CREATE TRIGGER slow_insert BEFORE INSERT ON user FOR EACH ROW "
+        "DO SLEEP(IF(GET_LOCK('tws_slow_insert', 0), 2, 0))")
+    try:
+        with server(binary, actor, 3, extra_args=("-c", "1", "-t", "1")) as (proc, port), \
+                ExitStack() as stack:
+            baseline = fd_count(proc)
+            clients = {}
+            for i in range(count):
+                name = prefix + str(i)
+                clients[name] = stack.enter_context(socket.create_connection((HOST, port), timeout=22))
+            for name, client in clients.items():
+                body = urlencode({"user": name, "password": secrets.token_hex(12)}).encode()
+                client.sendall(b"POST /3CGISQL.cgi HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                               b"Content-Type: application/x-www-form-urlencoded\r\n"
+                               b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+            if stopping:
+                deadline = time.monotonic() + 5
+                while sql("SELECT IS_USED_LOCK('tws_slow_insert') IS NOT NULL") != "1":
+                    require(time.monotonic() < deadline, "未观察到慢注册")
+                    time.sleep(.01)
+                proc.terminate()
+                stopped_at = time.monotonic()
+
+            succeeded = set()
+            for name, client in clients.items():
+                with http.client.HTTPResponse(client) as reply:
+                    try:
+                        reply.begin()
+                    except (http.client.RemoteDisconnected, ConnectionResetError):
+                        continue
+                    require(reply.status == 200 and reply.read() == (ASSETS / "log.html").read_bytes(),
+                            "慢注册响应异常")
+                    succeeded.add(name)
+            if stopping:
+                # 第三条 SQL 尚在执行，网络已到排空期限，主线程在等待工作线程退出。
+                require(4.5 <= time.monotonic() - stopped_at < 6.5 and proc.poll() is None,
+                        "未在排空到期后等到在途 SQL")
+                proc.send_signal(signal.SIGINT)
+                require(proc.wait(timeout=5) == 0, "等待工作线程时重复信号改变了退出码")
+            else:
+                # 同一线程已经处理完前面的任务，此时核对数据库不会漏掉晚执行的写入。
+                get_page(port, "/", wait_close=True)
+                require(fd_count(proc) == baseline, "任务超时后未回收全部连接")
+
+        rows = set(sql(f"SELECT username FROM user WHERE username LIKE '{prefix}%'").splitlines())
+        if stopping:
+            require(len(succeeded) == 2 and rows == set(clients), "排空前后的响应或在途写入结果异常")
+        else:
+            require(0 < len(succeeded) < count and rows == succeeded,
+                    f"排队超时后仍写入或丢失在途响应，成功页 {len(succeeded)}，落库 {len(rows)}")
+    finally:
+        sql("DROP TRIGGER slow_insert")
+    print(f"actor={actor} 慢注册 stopping={stopping} 成功页={len(succeeded)} 落库={len(rows)} 通过",
+          flush=True)
+
+
 def check_log_shutdown(binary, work, actor, async_log):
     logdir = work / f"concurrent-logs-{actor}-{async_log}"
     logdir.mkdir()
@@ -281,6 +344,42 @@ def check_log_shutdown(binary, work, actor, async_log):
     require(name.encode() not in logs and password.encode() not in logs, "并发日志包含凭据")
     print(f"actor={actor} 异步日志={async_log} 并发={clients} SIGTERM 后核对 {len(lines)} 条日志通过",
           flush=True)
+
+
+def check_signal_during_log_drain(binary, work):
+    # 用填满的 FIFO 暂停异步写线程，确保第二个停止信号落在工作线程退出之后。
+    logdir = work / "signal-logs"
+    logdir.mkdir()
+    path = logdir / time.strftime("%Y_%m_%d_ServerLog")
+    os.mkfifo(path)
+    with ExitStack() as stack:
+        fifo = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        stack.callback(os.close, fifo)
+        size = fcntl.fcntl(fifo, fcntl.F_GETPIPE_SZ)
+        require(os.write(fifo, b"x" * size) == size, "无法暂停日志写入")
+        extra = ("-t", "2", "-l", "0", "-w", "1")
+        with server(binary, 0, 3, logdir, extra) as (proc, port):
+            try:
+                sql("REVOKE SELECT ON tws_test.user FROM 'tws_app'@'localhost'")
+                try:
+                    require(post(port, secrets.token_hex(8), secrets.token_hex()) == 500,
+                            "未触发异步错误日志")
+                finally:
+                    sql("GRANT SELECT ON tws_test.user TO 'tws_app'@'localhost'")
+                tasks = Path(f"/proc/{proc.pid}/task")
+                before = len(list(tasks.iterdir()))
+                proc.terminate()
+                deadline = time.monotonic() + 3
+                while len(list(tasks.iterdir())) > before - 2:
+                    require(proc.poll() is None and time.monotonic() < deadline, "未进入日志排空阶段")
+                    time.sleep(.01)
+                proc.terminate()
+            finally:
+                os.read(fifo, size)
+            require(proc.wait(timeout=5) == 0, "日志排空时重复信号改变了退出码")
+            require(os.read(fifo, 4096).endswith(b"Account operation=login result=error\n"),
+                    "重复停机信号导致异步日志丢失")
+    print("异步日志排空期间重复 SIGTERM 和记录核对通过", flush=True)
 
 
 def check_recovery(binary, work, db):
@@ -320,9 +419,13 @@ def main():
             for actor in (0, 1):
                 check_registration(binary, work, actor, db_password)
                 check_account_shutdown(binary, actor)
+                if args.full:
+                    check_slow_registrations(binary, actor, stopping=False)
+                    check_slow_registrations(binary, actor, stopping=True)
                 for async_log in (0, 1):
                     check_log_shutdown(binary, work, actor, async_log)
             if args.full:
+                check_signal_during_log_drain(binary, work)
                 for script, flag in (("http_integration.py", "--accounts"), ("concurrency.py", "--timeouts")):
                     subprocess.run([sys.executable, "-B", TESTS / script, binary, flag], check=True, timeout=180)
             check_recovery(binary, work, db)

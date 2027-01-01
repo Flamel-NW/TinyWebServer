@@ -72,15 +72,16 @@ if(BUILD_TESTING)
 
     add_executable(lifecycle_test tests/lifecycle_test.cc timer/timer.cc)
     target_compile_features(lifecycle_test PRIVATE cxx_std_17)
-    target_include_directories(lifecycle_test PRIVATE thread timer queue)
+    target_include_directories(lifecycle_test PRIVATE thread timer queue server)
     target_link_libraries(lifecycle_test PRIVATE Threads::Threads)
     add_test(NAME timer_lifecycle COMMAND lifecycle_test timer)
     add_test(NAME thread_pool_shutdown COMMAND lifecycle_test pool)
     add_test(NAME thread_pool_cancel COMMAND lifecycle_test cancel)
+    add_test(NAME request_task_timeout COMMAND lifecycle_test task)
     add_test(NAME queue_shutdown COMMAND lifecycle_test queue)
     add_test(NAME queue_fifo_timeout COMMAND lifecycle_test fifo)
     add_test(NAME queue_concurrent COMMAND lifecycle_test concurrent)
-    set_tests_properties(timer_lifecycle thread_pool_shutdown thread_pool_cancel queue_shutdown
+    set_tests_properties(timer_lifecycle thread_pool_shutdown thread_pool_cancel request_task_timeout queue_shutdown
         queue_fifo_timeout queue_concurrent PROPERTIES TIMEOUT 10)
 
     add_executable(log_test tests/log_test.cc)
