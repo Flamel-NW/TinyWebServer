@@ -168,7 +168,7 @@ impl Request {
         if !path.starts_with(b"/") {
             return None;
         }
-        self.path = decode(path, false, MAX_HEADERS)?.to_vec();
+        self.path = std::mem::take(&mut *decode(path, false, MAX_HEADERS)?);
         Some(())
     }
 
@@ -221,6 +221,7 @@ impl Request {
             return None;
         }
         let body = input.get(self.start..self.size())?;
+        let body = body.strip_suffix(b"&").unwrap_or(body);
         let (mut name, mut password) = (None, None);
         for field in body.split(|b| *b == b'&') {
             let (key, value) = split(field, b'=')?;
@@ -246,7 +247,7 @@ mod tests {
 
     #[test]
     fn fragmented_pipeline() {
-        let body = "password=%2B%26%3D&us%65r=%E6%B5%8B+name";
+        let body = "password=%2B%26%3D&us%65r=%E6%B5%8B+name&";
         let req = format!(
             "POST /2CGISQL.cgi?src=x HTTP/1.1\r\nHost: h\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()

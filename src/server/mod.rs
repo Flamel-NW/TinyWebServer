@@ -16,7 +16,7 @@ use nix::sys::signalfd::{SfdFlags, SignalFd};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const LISTENER: u64 = 0;
@@ -96,7 +96,7 @@ struct Server {
     epoll: Epoll,
     signals: SignalFd,
     wake: Arc<EventFd>,
-    completed: mpsc::Receiver<Completion>,
+    completed: Arc<Mutex<Vec<Completion>>>,
     listener: Option<TcpListener>,
     retry_at: Option<Instant>,
     backoff: Duration,
@@ -142,14 +142,21 @@ pub fn run(config: Config, queue_capacity: usize) -> Result<(), Box<dyn std::err
     )?);
     epoll.add(&signals, EpollEvent::new(Flags::EPOLLIN, STOP))?;
     epoll.add(&*wake, EpollEvent::new(Flags::EPOLLIN, COMPLETIONS))?;
-    let (tx, completed) = mpsc::channel();
+    let completed = Arc::new(Mutex::new(Vec::new()));
     let workers = {
         let app = app.clone();
         let wake = wake.clone();
+        let completed = completed.clone();
         let reactor = config.reactor;
         ThreadPool::with_handler(config.threads, queue_capacity, move |task: Task| {
             let result = task.run(&app, reactor);
-            if tx.send(result).is_ok() {
+            let first = {
+                let mut ready = completed.lock().unwrap();
+                ready.push(result);
+                ready.len() == 1
+            };
+            // 同一批完成结果只唤醒一次。系统调用期间不持有队列锁。
+            if first {
                 while wake.write(1) == Err(Errno::EINTR) {}
             }
         })?
@@ -284,10 +291,11 @@ impl Server {
 
     fn event_loop(&mut self) -> nix::Result<()> {
         let mut events = vec![EpollEvent::empty(); 4096];
+        let mut batch = Vec::new();
         loop {
             let now = Instant::now();
             let deadline = self.app.deadline.get().copied();
-            if deadline.is_some_and(|end| now >= end || self.clients.slots.is_empty()) {
+            if deadline.is_some_and(|end| now >= end) {
                 return Ok(());
             }
             self.clients.expire(now);
@@ -334,7 +342,7 @@ impl Server {
                         self.begin_drain();
                     }
                     LISTENER => self.accept()?,
-                    COMPLETIONS => self.completions(),
+                    COMPLETIONS => self.completions(&mut batch),
                     id => self.dispatch(id, event.events()),
                 }
             }
@@ -358,7 +366,8 @@ impl Server {
                         self.linger(conn);
                     }
                 }
-                _ => self.clients.insert(conn, state, end.min(deadline)),
+                // 已派发任务仍在领取时检查原排队期限。当前响应共享完整排空期限。
+                _ => self.clients.insert(conn, state, deadline),
             }
         }
     }
@@ -443,13 +452,15 @@ impl Server {
         }
     }
 
-    fn completions(&mut self) {
+    fn completions(&mut self, batch: &mut Vec<Completion>) {
         while self.wake.read() == Err(Errno::EINTR) {}
-        while let Ok(Completion {
+        // 新结果留给下一轮 epoll，避免连续流水线任务占住事件循环。
+        std::mem::swap(batch, &mut *self.completed.lock().unwrap());
+        for Completion {
             id,
             mut http,
             mut action,
-        }) = self.completed.try_recv()
+        } in batch.drain(..)
         {
             let Some(slot) = self.clients.take(id) else {
                 continue;

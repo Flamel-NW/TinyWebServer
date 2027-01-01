@@ -49,13 +49,10 @@ impl Status {
 }
 
 fn mime(path: &[u8]) -> &'static str {
-    match path
-        .rsplit(|b| *b == b'.')
-        .next()
-        .unwrap()
-        .to_ascii_lowercase()
-        .as_slice()
-    {
+    let Some(dot) = path.iter().rposition(|b| *b == b'.') else {
+        return "application/octet-stream";
+    };
+    match path[dot + 1..].to_ascii_lowercase().as_slice() {
         b"html" | b"htm" => "text/html; charset=utf-8",
         b"css" => "text/css; charset=utf-8",
         b"js" => "text/javascript; charset=utf-8",
