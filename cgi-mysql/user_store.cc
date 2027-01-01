@@ -196,6 +196,11 @@ void UserStore::migrate_legacy(LegacySource source) {
         throw runtime_error("Migration requires an empty user table");
 
     auto reader = open_migration_connection();
+    // 流式读取期间，逐行哈希可能使 MySQL 阻塞在发送结果集上。
+    // wait_timeout 只保护已经空闲的会话，这里单独给读会话留出相同的发送预算。
+    if (mysql_query(reader.get(), "SET SESSION net_write_timeout = "
+                                  "CAST(GREATEST(@@SESSION.net_write_timeout, 28800) AS UNSIGNED)"))
+        throw runtime_error("Cannot configure legacy snapshot send timeout");
     if (mysql_query(reader.get(), "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ") ||
         mysql_query(reader.get(), "START TRANSACTION READ ONLY"))
         throw runtime_error("Cannot start legacy snapshot");

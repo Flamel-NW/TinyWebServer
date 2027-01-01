@@ -181,6 +181,31 @@ def check_migration_timeout(binary):
     print("1 秒空闲超时下 raw 和 form 各 60 行完整迁移、原表保留和全部账户并发登录通过", flush=True)
 
 
+def check_migration_backpressure(binary):
+    # 每行编码后 552 字节，解码后两列各 100 字节。让结果集超过常见的本地套接字缓冲。
+    accounts = [("+" * 96 + f"{i:04d}", "&" * 80 + secrets.token_hex(10)) for i in range(512)]
+    encoded = [(quote_plus(n), quote_plus(p)) for n, p in accounts]
+    sql("ALTER TABLE user_legacy MODIFY username VARCHAR(300), MODIFY passwd VARCHAR(300)")
+    legacy(encoded)
+    original = int(sql("SELECT @@GLOBAL.net_write_timeout"))
+    try:
+        # 仅修改本测试的隔离实例。工具应只延长自己的读会话超时。
+        sql("SET GLOBAL net_write_timeout=1")
+        subprocess.run([binary.with_name("migrate_users"), "--source", "form"], check=True, timeout=180)
+        require(sql("SELECT @@GLOBAL.net_write_timeout") == "1", "迁移改变了全局发送超时")
+    finally:
+        sql(f"SET GLOBAL net_write_timeout={original}")
+    require(sql("SELECT username FROM user ORDER BY username").splitlines() ==
+            [n for n, _ in accounts], "大结果集迁移丢失用户")
+    require(sql("SELECT username, passwd FROM user_legacy ORDER BY username").splitlines() ==
+            [n + "\t" + p for n, p in encoded], "迁移改变了旧表")
+    with server(binary, 0, 3) as (_, port):
+        for account in (accounts[0], accounts[len(accounts) // 2], accounts[-1]):
+            require(post(port, *account) == "welcome", "大结果集迁移后原始输入登录失败")
+    sql("DELETE FROM user")
+    print("1 秒发送超时下 512 行表单迁移、旧表保留和首中尾登录通过", flush=True)
+
+
 def check_migration_stream(binary):
     tool = binary.with_name("migrate_users")
     accounts = [(name, secrets.token_hex(12)) for name in ("one", "two", "three")]
@@ -579,6 +604,8 @@ def main():
             check_migration_charset(binary)
             check_migration_timeout(binary)
             check_migration_stream(binary)
+            if args.full:
+                check_migration_backpressure(binary)
             check_migration(binary)
             for actor in (0, 1):
                 check_accept_retry(binary, actor)
