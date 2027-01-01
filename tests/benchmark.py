@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from concurrency import HOST, exercise_linger, get_page, main_cpu_ns, server
+from concurrency import HOST, PAGES, exercise_linger, get_page, main_cpu_ns, server
 from database_integration import SCHEMA, mysql_instance, sql
 
 # 只在结束时读取统计数据，不在 wrk 的每次响应路径中运行 Lua。
@@ -34,9 +34,9 @@ def rss_kib(pid):
     raise RuntimeError("无法读取服务进程 RSS")
 
 
-def measure(pid, port, script, clients, seconds):
+def measure(pid, port, script, clients, seconds, path="/"):
     cmd = ["wrk", "-t", str(min(2, clients)), "-c", str(clients), "-d", f"{seconds}s",
-           "-s", str(script), f"http://{HOST}:{port}/"]
+           "-s", str(script), f"http://{HOST}:{port}{path}"]
     samples = []
     before = main_cpu_ns(pid)
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as load:
@@ -66,10 +66,10 @@ def measure(pid, port, script, clients, seconds):
 def run(binary, actor, script, args):
     with server(binary, actor, 3) as (proc, port):
         idle = rss_kib(proc.pid)
-        single = measure(proc.pid, port, script, 1, 1)
-        measure(proc.pid, port, script, args.clients, 1)  # 预热，不计入统计
-        row = measure(proc.pid, port, script, args.clients, args.seconds)
-        get_page(port, "/", wait_close=True)
+        single = measure(proc.pid, port, script, 1, 1, args.path)
+        measure(proc.pid, port, script, args.clients, 1, args.path)  # 预热，不计入统计
+        row = measure(proc.pid, port, script, args.clients, args.seconds, args.path)
+        get_page(port, args.path, wait_close=True)
         row.update(idle_kib=idle, single_p50_us=single["p50_us"])
         return row
 
@@ -77,6 +77,8 @@ def run(binary, actor, script, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", nargs="+", type=Path, help="依次测试的服务可执行文件")
+    parser.add_argument("--actor", type=int, choices=(0, 1), help="只测试一种并发模型")
+    parser.add_argument("--path", default="/", choices=tuple(PAGES), help="长连接测试的静态资源")
     parser.add_argument("--clients", type=int, default=128)
     parser.add_argument("--seconds", type=int, default=4)
     parser.add_argument("--rounds", type=int, default=3)
@@ -84,6 +86,8 @@ def main():
     parser.add_argument("--requests", type=int, default=1024, help="混合测试每轮的短连接请求数")
     args = parser.parse_args()
     if args.idle_connections is not None:
+        if args.path != "/":
+            parser.error("混合测试只支持首页")
         if args.idle_connections < 1 or not 1 <= args.clients <= args.requests or args.rounds < 1:
             parser.error("混合测试的连接数和轮数必须为正，短连接请求数不能低于并发数")
         limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
@@ -93,6 +97,7 @@ def main():
         parser.error("需要先安装 wrk")
     elif args.clients < 2 or args.clients % 2 or args.rounds < 1 or args.seconds < 1:
         parser.error("并发数需为正偶数，轮数和秒数需为正整数")
+    actors = (0, 1) if args.actor is None else (args.actor,)
     binaries = [binary.resolve(strict=True) for binary in args.binaries]
     os.environ.pop("MYSQL_PWD", None)
     os.environ.pop("TWS_DB_PASSWORD", None)
@@ -114,17 +119,17 @@ def main():
                 # 轮换版本顺序，所有负载串行执行。
                 start = n % len(binaries)
                 for binary in binaries[start:] + binaries[:start]:
-                    for actor in (0, 1):
+                    for actor in actors:
                         if args.idle_connections is None:
                             row = run(binary, actor, script, args)
                         else:
                             row = exercise_linger(binary, actor, args.idle_connections,
                                                   args.clients, args.requests)
                         results.setdefault((binary, actor), []).append(row)
-                        print(json.dumps(dict(binary=str(binary), actor=actor, run=n+1, **row)), flush=True)
+                        print(json.dumps(dict(binary=str(binary), actor=actor, path=args.path, run=n+1, **row)), flush=True)
             for (binary, actor), rows in results.items():
                 medians = {k: statistics.median(r[k] for r in rows) for k in rows[0]}
-                print(json.dumps(dict(binary=str(binary), actor=actor, run="median", **medians)))
+                print(json.dumps(dict(binary=str(binary), actor=actor, path=args.path, run="median", **medians)))
 
 
 if __name__ == "__main__":

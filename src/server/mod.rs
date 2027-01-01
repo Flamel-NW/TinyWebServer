@@ -13,9 +13,10 @@ use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags as Flags, 
 use nix::sys::eventfd::{EfdFlags, EventFd};
 use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
+use socket2::{Domain, Socket, Type};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -134,8 +135,11 @@ pub fn run(config: Config, queue_capacity: usize) -> Result<(), Box<dyn std::err
         log,
         deadline: OnceLock::new(),
     });
-    let listener = TcpListener::bind(("0.0.0.0", config.port))?;
+    let listener = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    listener.set_reuse_address(true)?;
     listener.set_nonblocking(true)?;
+    listener.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, config.port).into())?;
+    listener.listen(nix::libc::SOMAXCONN)?;
     let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
     let wake = Arc::new(EventFd::from_flags(
         EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK,
@@ -170,7 +174,7 @@ pub fn run(config: Config, queue_capacity: usize) -> Result<(), Box<dyn std::err
         signals,
         wake,
         completed,
-        listener: Some(listener),
+        listener: Some(listener.into()),
         retry_at: None,
         backoff: Duration::ZERO,
         clients: Clients::default(),

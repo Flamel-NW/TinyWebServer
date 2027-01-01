@@ -2,6 +2,7 @@ use nix::errno::Errno;
 use nix::fcntl::{openat, OFlag};
 use nix::sys::sendfile::sendfile;
 use nix::sys::stat::Mode;
+use socket2::SockRef;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -178,7 +179,13 @@ impl Response {
     pub fn write(&mut self, mut socket: &TcpStream, single: bool) -> io::Result<()> {
         while self.pending() {
             let sending_header = self.sent < self.buffer.len();
-            let result = if sending_header {
+            let result = if sending_header && self.file.is_some() {
+                // 紧接着用 sendfile 发送正文，避免小响应头单独发包后正文等待延迟 ACK。
+                SockRef::from(socket).send_with_flags(
+                    &self.buffer[self.sent..],
+                    nix::libc::MSG_MORE | nix::libc::MSG_NOSIGNAL,
+                )
+            } else if sending_header {
                 socket.write(&self.buffer[self.sent..])
             } else {
                 let (file, left) = self.file.as_ref().unwrap();
