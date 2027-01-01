@@ -68,6 +68,48 @@ void test_timers() {
     check(timers.wait_ms(now) == -1);
 }
 
+void test_timer_ownership() {
+    using namespace std::chrono;
+    const TimerUtil::Clock::time_point now{};
+    TimerUtil node{1, now + seconds(1)};
+    {
+        TimerList first;
+        first.add_timer(&node);
+        check(first.wait_ms(now) == 1000);
+    }
+    TimerList timers;
+    timers.add_timer(&node);
+    check(timers.wait_ms(now) == 1000);
+
+    // 已挂入节点的副本可以单独入堆，两个等时节点按顺序弹出。
+    TimerUtil copy = node;
+    check(copy.id == node.id && copy.expire == node.expire);
+    timers.add_timer(&copy);
+    check(timers.pop_expired(node.expire) == &node);
+    check(timers.pop_expired(node.expire) == &copy);
+    check(timers.wait_ms(now) == -1);
+
+    TimerList other;
+    TimerUtil later{2, now + seconds(2)};
+    timers.add_timer(&later);
+    timers.add_timer(&node);
+    other.add_timer(&node);
+    timers.del_timer(&node);
+    check(timers.wait_ms(now) == 2000 && other.wait_ms(now) == 1000);
+    {
+        TimerUtil local{3, now + seconds(3)};
+        timers.add_timer(&local);
+        local = node;
+        check(local.id == node.id && timers.wait_ms(now) == 1000);
+        check(other.pop_expired(node.expire) == &node);
+        check(other.wait_ms(now) == -1);
+    }
+    // 堆顶先析构，剩余节点的下标和期限均应有效。
+    check(timers.wait_ms(now) == 2000);
+    timers.del_timer(&later);
+    check(timers.wait_ms(now) == -1);
+}
+
 void test_timer_ordering() {
     using namespace std::chrono;
     using Time = TimerUtil::Clock::time_point;
@@ -276,6 +318,8 @@ void test_queue_concurrent() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "timer")
         test_timers();
+    else if (argc == 2 && std::string(argv[1]) == "timer_ownership")
+        test_timer_ownership();
     else if (argc == 2 && std::string(argv[1]) == "timer_ordering")
         test_timer_ordering();
     else if (argc == 2 && std::string(argv[1]) == "pool")

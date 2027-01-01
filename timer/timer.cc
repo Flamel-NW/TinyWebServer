@@ -2,6 +2,25 @@
 
 #include <climits>
 
+TimerUtil& TimerUtil::operator=(const TimerUtil& other) {
+    id = other.id;
+    expire = other.expire;
+    if (owner_)
+        owner_->modify_timer(this);
+    return *this;
+}
+
+TimerUtil::~TimerUtil() {
+    if (owner_)
+        owner_->del_timer(this);
+}
+
+TimerList::~TimerList() {
+    // 先析构的节点已自行摘除，剩余节点可继续用于其他堆。
+    for (auto* timer : heap_)
+        timer->owner_ = nullptr;
+}
+
 bool TimerList::earlier(const TimerUtil* a, const TimerUtil* b) {
     // 同一截止时间按入堆顺序处理，原地续期不改变该顺序。
     return a->expire < b->expire || (a->expire == b->expire && a->order_ < b->order_);
@@ -38,20 +57,24 @@ void TimerList::adjust(std::size_t index) {
 }
 
 void TimerList::add_timer(TimerUtil* timer) {
-    if (timer->index_ != TimerUtil::detached) {
+    if (timer->owner_ == this) {
         modify_timer(timer);
         return;
     }
+    // 先扩容，分配失败时节点仍留在原堆。
     heap_.push_back(timer);
+    if (timer->owner_)
+        timer->owner_->del_timer(timer);
+    timer->owner_ = this;
     timer->order_ = next_order_++;
     adjust(heap_.size() - 1);
 }
 
 void TimerList::del_timer(TimerUtil* timer) {
-    const auto index = timer->index_;
-    if (index >= heap_.size() || heap_[index] != timer)
+    if (timer->owner_ != this)
         return;
-    timer->index_ = TimerUtil::detached;
+    const auto index = timer->index_;
+    timer->owner_ = nullptr;
     heap_[index] = heap_.back();
     heap_.pop_back();
     if (index < heap_.size())
@@ -59,9 +82,8 @@ void TimerList::del_timer(TimerUtil* timer) {
 }
 
 void TimerList::modify_timer(TimerUtil* timer) {
-    const auto index = timer->index_;
-    if (index < heap_.size() && heap_[index] == timer)
-        adjust(index);
+    if (timer->owner_ == this)
+        adjust(timer->index_);
 }
 
 int TimerList::wait_ms(TimerUtil::Clock::time_point now) const {
