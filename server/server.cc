@@ -174,18 +174,20 @@ void Server::begin_drain() {
     timers_.del_timer(&accept_retry_);
     close(listenfd_);
     listenfd_ = -1;
-    // 只排空已经派发的请求和等可写的响应。空闲或仍在等待读取的连接直接关闭。
+    // 已回到等读状态的长连接也可能还有数据在内核发送队列中。
     for (auto it = connections_.begin(); it != connections_.end();) {
         auto current = it++;
         Connection& conn = current->second;
         if (conn.lingering)
             continue;
-        if (!conn.task.pending() && !conn.http.has_pending_write()) {
-            close_conn(current->first);
-        } else {
+        if (conn.task.pending() || conn.http.has_pending_write()) {
             // 响应共用排空期限。半关闭后再单独限制等待对端 EOF 的时间。
             timers_.del_timer(&conn.timer);
             conn.http.stop_keep_alive();
+        } else if (conn.http.has_sent_response()) {
+            begin_linger(current->first, conn);
+        } else {
+            close_conn(current->first);
         }
     }
 }
@@ -369,18 +371,10 @@ void Server::apply_result(uint64_t id, HttpConn::Action action) {
     }
     // 停机前已经生成的响应头可能仍允许复用。写完后即使返回 Read/Process 也不再派发。
     if (action == HttpConn::Action::Finish || (drain_deadline_ && action != HttpConn::Action::Write)) {
-        if ((!drain_deadline_ && !opt_linger_) || shutdown(conn.fd, SHUT_WR) != 0) {
+        if (!drain_deadline_ && !opt_linger_)
             close_conn(id);
-            return;
-        }
-        conn.lingering = true;
-        if (drain_deadline_) {
-            conn.timer.expire = TimerUtil::Clock::now() + linger_timeout;
-            timers_.add_timer(&conn.timer);
-        } else {
-            delay_timer(conn.timer, linger_timeout);
-        }
-        discard_input(id, conn);
+        else
+            begin_linger(id, conn);
         return;
     }
     if (action == HttpConn::Action::Process) {
@@ -392,6 +386,20 @@ void Server::apply_result(uint64_t id, HttpConn::Action action) {
     uint32_t event = action == HttpConn::Action::Read ? EPOLLIN : EPOLLOUT;
     if (!Utils::modify_fd(epollfd_, conn.fd, id, client_events(event)))
         close_conn(id);
+}
+
+void Server::begin_linger(uint64_t id, Connection& conn) {
+    if (shutdown(conn.fd, SHUT_WR) != 0) {
+        close_conn(id);
+        return;
+    }
+    conn.lingering = true;
+    conn.timer.expire = TimerUtil::Clock::now() + linger_timeout;
+    if (drain_deadline_)
+        conn.timer.expire = min(conn.timer.expire, *drain_deadline_);
+    // 已挂入的空闲定时器原地调整，排空过程中摘除的定时器重新挂入。
+    timers_.add_timer(&conn.timer);
+    discard_input(id, conn);
 }
 
 void Server::discard_input(uint64_t id, Connection& conn) {

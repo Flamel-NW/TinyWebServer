@@ -206,6 +206,44 @@ def check_download_shutdown(binary, actor, *, stalled=False, late=False, mode=3,
           flush=True)
 
 
+def check_buffered_shutdown(binary, actor, mode, linger):
+    # 图片能一次交给内核，但接收窗口不足以容纳整个响应。等服务重新等读后再停机。
+    with server(binary, actor, mode, extra_args=("-o", str(linger))) as (proc, port), \
+            socket.socket() as sock, sock.makefile("rb") as stream:
+        sock.settimeout(3)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+        sock.connect((HOST, port))
+        sock.sendall(b"GET /frame.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        if stream.readline() != b"HTTP/1.1 200 OK\r\n":
+            raise RuntimeError("长连接首条响应状态异常")
+        headers = http.client.parse_headers(stream)
+        expected = (ASSETS / "frame.jpg").read_bytes()
+        if int(headers["Content-Length"]) != len(expected) or headers["Connection"] != "keep-alive":
+            raise RuntimeError("未建立预期的长连接")
+        time.sleep(.05)
+        proc.terminate()
+        sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        time.sleep(.06)
+        if stream.read(len(expected)) != expected or stream.read(1):
+            raise RuntimeError("已交给内核的响应被截断或停机后仍派发了下一请求")
+        sock.shutdown(socket.SHUT_WR)
+        if proc.wait(timeout=3) != 0:
+            raise RuntimeError("长连接未正常排空")
+
+
+def check_incomplete_shutdown(binary, actor):
+    with server(binary, actor, 3) as (proc, port), \
+            socket.create_connection((HOST, port), timeout=3) as sock:
+        sock.sendall(b"POST /5 HTTP/1.1\r\nHost: localhost\r\n"
+                     b"Content-Length: 10\r\nExpect: 100-continue\r\n\r\n")
+        interim = b"HTTP/1.1 100 Continue\r\n\r\n"
+        if sock.recv(len(interim), socket.MSG_WAITALL) != interim:
+            raise RuntimeError("未收到中间响应")
+        proc.terminate()
+        if sock.recv(1) or proc.wait(timeout=3) != 0:
+            raise RuntimeError("停机时不应继续等待首条请求的正文")
+
+
 def check_file_status(binary):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work) / "root"
@@ -327,9 +365,12 @@ def main():
             check_linger(binary, actor, linger)
         check_download_shutdown(binary, actor)
         check_download_shutdown(binary, actor, stalled=True)
+        check_incomplete_shutdown(binary, actor)
         for mode in (0, 3):
             for linger in (0, 1):
                 check_download_shutdown(binary, actor, late=True, mode=mode, linger=linger)
+                check_buffered_shutdown(binary, actor, mode, linger)
+        print(f"actor={actor} 停机时已交内核的响应完整，未派发后续请求，未完成正文关闭通过", flush=True)
     with tempfile.TemporaryDirectory() as empty:
         # 工作目录没有 root/，默认资源应随二进制一起部署。
         with server(binary, 1, 3, empty) as (_, port):

@@ -54,6 +54,7 @@ private:
     void schedule_accept_retry(int error);
     void accept_client_data();
     void begin_drain();
+    void begin_linger(uint64_t id, Connection& conn);
     void discard_input(uint64_t id, Connection& conn);
     void dispatch(uint64_t id, uint32_t events);
     void submit(uint64_t id, HttpConn::Action operation, bool half_closed = false);

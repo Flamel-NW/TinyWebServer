@@ -299,6 +299,7 @@ HttpConn::Action HttpConn::write() {
         writing_continue_ = false;
         return Action::Read;
     }
+    sent_response_ = true;
     unmap();
     if (!keep_alive_)
         return Action::Finish;
