@@ -41,24 +41,34 @@ impl Users {
 
     // 哈希计算不占用数据库连接。写入结果不明时不会自动重试。
     pub fn register(&self, fields: &Credentials) -> Result<bool, Failure> {
+        if self.0.stopped() {
+            return Err(Failure::Unavailable);
+        }
         let hash = password::hash(&fields.password).ok_or(Failure::Internal)?;
-        self.0
-            .run(|db| match db.exec_drop(INSERT, (&fields.name, hash)) {
-                Ok(()) if db.affected_rows() == 1 => Ok(true),
-                Err(mysql::Error::MySqlError(e)) if e.code == 1062 => Ok(false),
-                _ => Err(Failure::Internal),
+        let result = self
+            .0
+            .run(|db| {
+                db.exec_drop(INSERT, (&fields.name, hash))?;
+                Ok(db.affected_rows())
             })
-            .ok_or(Failure::Unavailable)?
+            .ok_or(Failure::Unavailable)?;
+        match result {
+            Ok(1) => Ok(true),
+            Err(mysql::Error::MySqlError(e)) if e.code == 1062 => Ok(false),
+            _ => Err(Failure::Internal),
+        }
     }
 
     pub fn login(&self, fields: &Credentials) -> Result<bool, Failure> {
         let hash: Option<Vec<u8>> = self
             .0
             .run(|db| {
-                db.exec_first(
+                db.exec_first_opt(
                     "SELECT password_hash FROM `user` WHERE username = ?",
                     (&fields.name,),
-                )
+                )?
+                .transpose()
+                .map_err(mysql::Error::from)
             })
             .ok_or(Failure::Unavailable)?
             .map_err(|_| Failure::Internal)?;

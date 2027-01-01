@@ -42,16 +42,23 @@ fn password() -> Result<String, &'static str> {
     Ok(secret)
 }
 
+fn setting(key: &str, fallback: &str) -> Result<String, &'static str> {
+    match env::var(key) {
+        Ok(s) if !s.is_empty() => Ok(s),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err("Expected UTF-8 for TWS_DB_NAME and MYSQL_UNIX_PORT")
+        }
+        _ => Ok(fallback.into()),
+    }
+}
+
 pub(super) fn connect() -> Result<Conn, &'static str> {
     let user = env::var("TWS_DB_USER")
         .ok()
         .filter(|s| !s.is_empty())
         .ok_or("Set TWS_DB_USER")?;
-    let database = env::var("TWS_DB_NAME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "tiny_web_server".into());
-    let socket = env::var("MYSQL_UNIX_PORT").unwrap_or_else(|_| "/run/mysqld/mysqld.sock".into());
+    let database = setting("TWS_DB_NAME", "tiny_web_server")?;
+    let socket = setting("MYSQL_UNIX_PORT", "/run/mysqld/mysqld.sock")?;
     let timeout = Some(Duration::from_secs(3));
     let opts = OptsBuilder::new()
         .user(Some(user))
@@ -103,8 +110,18 @@ impl Pool {
     }
 
     pub fn stop(&self) {
-        self.state.lock().unwrap().stopped = true;
+        let idle = {
+            let mut state = self.state.lock().unwrap();
+            state.stopped = true;
+            std::mem::take(&mut state.idle)
+        };
         self.available.notify_all();
+        // 关闭连接可能向 MySQL 写入退出命令，放在池锁之外。
+        drop(idle);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.state.lock().unwrap().stopped
     }
 
     /// 探测和重连均在锁外执行。每次借用最多重连一次，其他线程可同时归还健康连接。
@@ -160,13 +177,29 @@ impl Pool {
         None
     }
 
-    pub fn run<T>(&self, f: impl FnOnce(&mut Conn) -> T) -> Option<T> {
+    pub fn run<T>(
+        &self,
+        f: impl FnOnce(&mut Conn) -> mysql::Result<T>,
+    ) -> Option<mysql::Result<T>> {
         let mut db = self.acquire()?;
-        if self.state.lock().unwrap().stopped {
+        if self.stopped() {
             return None;
         }
         let result = f(&mut db);
-        self.state.lock().unwrap().idle.push(db);
+        let mut state = self.state.lock().unwrap();
+        if !state.stopped {
+            // 读超时后仍可能收到上一条 SQL 的应答，ping 无法恢复报文边界。
+            // 仅留下待重建的槽位。明确的 SQL 错误（如重复键）仍可复用连接。
+            if result
+                .as_ref()
+                .is_err_and(mysql::Error::is_connectivity_error)
+            {
+                state.missing += 1;
+            } else {
+                state.idle.push(db);
+            }
+        }
+        drop(state);
         self.available.notify_one();
         Some(result)
     }

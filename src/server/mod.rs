@@ -184,13 +184,13 @@ pub fn run(config: Config, queue_capacity: usize) -> Result<(), Box<dyn std::err
 impl Drop for Server {
     fn drop(&mut self) {
         self.listener.take();
-        self.app.users.stop();
         for slot in self.clients.slots.values() {
             if let State::Pending(phase) = &slot.state {
                 *phase.lock().unwrap() = Phase::Cancelled;
             }
             let _ = slot.conn.socket.shutdown(Shutdown::Both);
         }
+        self.app.users.stop();
         // 字段按声明顺序析构，工作线程和监听上报线程各自持有日志引用。
     }
 }

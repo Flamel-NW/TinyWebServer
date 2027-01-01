@@ -113,6 +113,8 @@ def check_startup(binary, work, db_password):
     for flag in ("-c", "-t"):
         for invalid in ("0", "-1", "2x", "99999999999999"):
             expect_failure(binary, flag.encode(), flag, invalid)
+    for key in ("TWS_DB_NAME", "MYSQL_UNIX_PORT"):
+        expect_failure(binary, key.encode(), env={**os.environ, key: os.fsdecode(b"bad-\xff")})
     env = os.environ.copy()
     del env["TWS_DB_PASSWORD_FILE"]
     expect_failure(binary, b"TWS_DB_PASSWORD_FILE", env=env)
@@ -651,6 +653,58 @@ def check_pool(binary):
     print("凭据来源、部分连接失效、健康连接复用和池容量恢复通过", flush=True)
 
 
+def check_null_hash(binary, actor):
+    # 启动校验后才变更表结构，确认异常结果行不会中止唯一的工作线程。
+    good, bad = secrets.token_hex(10), secrets.token_hex(10)
+    password = secrets.token_hex(16)
+    sessions = "SELECT ID FROM information_schema.processlist WHERE USER='tws_app'"
+    with server(binary, actor, 3, extra_args=("-c", "1", "-t", "1")) as (_, port):
+        initial = sql(sessions)
+        require(initial.isdigit(), "未找到唯一的应用会话")
+        require(post(port, good, password, True) == "log", "异常行测试准备失败")
+        sql("ALTER TABLE user MODIFY password_hash VARCHAR(255) CHARACTER SET ascii NULL")
+        try:
+            sql(f"INSERT INTO user (username, password_hash) VALUES ('{bad}', NULL)")
+            require(post(port, bad, password) == 500, "NULL 哈希未返回 500")
+            get_page(port, "/", wait_close=True)
+            require(post(port, good, password) == "welcome", "异常行影响了正常账户登录")
+            require(post(port, good, password, True) == "registerError", "重复键未返回重名页")
+            require(sql(sessions) == initial, "结果行转换失败或重复键不应丢弃健康连接")
+        finally:
+            sql(f"DELETE FROM user WHERE username IN ('{good}', '{bad}');"
+                "ALTER TABLE user MODIFY password_hash VARCHAR(255) CHARACTER SET ascii NOT NULL")
+    print(f"actor={actor} 异常哈希、工作线程存活及健康连接复用通过", flush=True)
+
+
+def check_sql_timeout(binary, actor):
+    good, slow = secrets.token_hex(10), secrets.token_hex(10)
+    password = secrets.token_hex(16)
+    sessions = "SELECT ID FROM information_schema.processlist WHERE USER='tws_app'"
+    # 在预热前创建触发器，避免 DDL 触发服务器重新准备缓存中的 INSERT，
+    # 干扰隔离实例的语句执行计数。只有第二次注册超过 3 秒读超时。
+    sql("CREATE TRIGGER delayed_reply BEFORE INSERT ON user FOR EACH ROW "
+        f"DO SLEEP(IF(NEW.username='{slow}', 4, 0))")
+    try:
+        with server(binary, actor, 3, extra_args=("-c", "1", "-t", "1")) as (_, port):
+            require(post(port, good, password, True) == "log", "超时测试注册失败")
+            require(post(port, good, password) == "welcome", "超时测试登录失败")
+            initial = sql(sessions)
+            require(initial.isdigit(), "未找到唯一的应用会话")
+            before = int(sql("SHOW GLOBAL STATUS LIKE 'Com_insert'").split()[1])
+            require(post(port, slow, password, True) == 500, "SQL 读超时未返回 500")
+            # 等待 INSERT 完成，将后续登录与仍在执行的事务隔开。
+            sql("DROP TRIGGER delayed_reply")
+            after = int(sql("SHOW GLOBAL STATUS LIKE 'Com_insert'").split()[1])
+            require(after - before == 1, f"超时注册期望执行一次，实际 {after - before} 次")
+            require(post(port, good, password) == "welcome", "迟到的注册应答影响了后续登录")
+            restored = sql(sessions)
+            require(restored.isdigit() and restored != initial, "超时连接未被替换")
+    finally:
+        sql("DROP TRIGGER IF EXISTS delayed_reply;"
+            f"DELETE FROM user WHERE username IN ('{good}', '{slow}')")
+    print(f"actor={actor} SQL 读超时、写入不重放及登录恢复通过", flush=True)
+
+
 def check_peer(binary, peer):
     for first, second in ((binary, peer), (peer, binary)):
         name = "测试 +%&" + secrets.token_hex(8)
@@ -710,6 +764,8 @@ def main():
                 check_registration(binary, work, actor, db_password)
                 check_account_shutdown(binary, actor)
                 if args.full:
+                    check_null_hash(binary, actor)
+                    check_sql_timeout(binary, actor)
                     check_slow_registrations(binary, actor, stopping=False)
                     check_slow_registrations(binary, actor, stopping=True)
                 for async_log in (0, 1):
