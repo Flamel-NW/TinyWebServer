@@ -311,11 +311,18 @@ def check_withdrawn_page(binary):
         src = Path(work) / "src/build/root"
         dst = Path(work) / "output/root"
         src.mkdir(parents=True)
+        # 首次发布前 root 尚不存在，父目录通过软链接访问。
+        runtime = Path(work) / "runtime"
+        runtime.mkdir()
+        dst.parent.symlink_to(runtime, target_is_directory=True)
+        (src / "withdrawn.html").write_bytes(b"withdrawn")
+        (src / "withdrawn.html").chmod(0o644)
         (src / "judge.html").write_bytes((ASSETS / "judge.html").read_bytes())
         (src / "judge.html").chmod(0o644)
         sync = [f"-Dweb_source={src}", f"-Dweb_output={dst}",
                 "-P", ROOT.parent / "cmake/sync_web_root.cmake"]
         subprocess.run(["cmake", *sync], cwd=work, check=True, timeout=10)
+        (src / "withdrawn.html").unlink()
         (dst / "zzz").mkdir()
         (src / "added.html").write_bytes(b"withdrawn")
         (src / "zzz").write_bytes(b"conflict")
@@ -329,10 +336,13 @@ def check_withdrawn_page(binary):
         with server(binary, 1, 3, work, ("-r", str(dst))) as (_, port):
             with closing(http.client.HTTPConnection(HOST, port, timeout=5)) as conn:
                 check_page(conn, "/", "judge.html")
-                conn.request("GET", "/added.html")
-                if conn.getresponse().status != 404:
-                    raise RuntimeError("同步失败后撤回的页面仍可访问")
-    print("同步失败并撤回后首页正文正确，/added.html 返回 404", flush=True)
+                for page in ("/added.html", "/withdrawn.html"):
+                    conn.request("GET", page)
+                    reply = conn.getresponse()
+                    reply.read()
+                    if reply.status != 404:
+                        raise RuntimeError(f"同步失败后撤回的页面仍可访问 {page}")
+    print("输出父目录为软链接时首页正常，撤回的页面均返回 404", flush=True)
 
 
 def check_accounts(binary):
