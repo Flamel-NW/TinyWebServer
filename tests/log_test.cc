@@ -7,12 +7,15 @@
 #include <cstdlib>
 #include <cwchar>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <sys/file.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <vector>
@@ -27,6 +30,9 @@ atomic<time_t> now{january};
 atomic<bool> delay_write{false};
 atomic<bool> short_write{false};
 atomic<bool> disk_full{false};
+atomic<int> fail_after{0};
+atomic<bool> fail_truncate{false};
+atomic<bool> external_append{false};
 atomic<int> stderr_records{0};
 promise<void> entered;
 promise<void> resume_writer;
@@ -182,6 +188,148 @@ void test_utf8(const fs::path& dir, int capacity) {
     check(actual == expected, "UTF-8 日志截断位置、标记、长度或换行不正确");
 }
 
+string contents(const fs::path& path) {
+    ifstream file(path, ios::binary);
+    check(file.good(), "缺少日志分卷");
+    return string(istreambuf_iterator<char>(file), {});
+}
+
+struct CaptureStderr {
+    int saved = dup(STDERR_FILENO);
+    explicit CaptureStderr(const fs::path& path) {
+        const int file = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        check(saved >= 0 && file >= 0 && dup2(file, STDERR_FILENO) >= 0, "无法捕获标准错误流");
+        close(file);
+    }
+    ~CaptureStderr() {
+        fflush(stderr);
+        dup2(saved, STDERR_FILENO);
+        close(saved);
+    }
+};
+
+void test_partial_write(const fs::path& dir, int capacity) {
+    const auto before = fd_count();
+    auto log = Log::get_instance();
+    const auto base = dir / "2024_01_01_Partial";
+    const auto fallback = dir / "stderr";
+    const string prefix = "2024-01-01 00:00:00.123456 [error]: ";
+    const string body = "中文é🚀";
+    string expected;
+    {
+        CaptureStderr capture(fallback);
+        check(log->init((dir / "Partial").c_str(), false, 128, 2, capacity), "日志初始化失败");
+        LOG_ERROR("before");
+        log->flush();
+        short_write = true; // 备用输出也需要循环写完。
+        // 包含前缀、2–4 字节字符内部和只差换行的短写，下一次写入固定返回 ENOSPC。
+        for (size_t split = 0; split <= body.size(); ++split) {
+            fail_after = static_cast<int>(prefix.size() + split);
+            check(LOG_ERROR("%s", body.c_str()), "短写记录未被接受");
+            log->flush();
+            check(fail_after == 0, "未触发短写后的磁盘写满");
+            expected += prefix + body + '\n';
+        }
+        LOG_ERROR("恢复");
+        LOG_ERROR("rotated");
+        log->shutdown();
+        short_write = false;
+    }
+    const auto output = contents(fallback);
+    const auto start = output.find(prefix);
+    check(start != string::npos && output.substr(start) == expected, "备用输出缺少完整的 UTF-8 记录");
+    check(contents(base) == prefix + "before\n" + prefix + "恢复\n", "原卷残留半行或覆盖了已有记录");
+    check(contents(base.string() + ".1") == prefix + "rotated\n", "失败记录错误计入轮转行数");
+    check(fd_count() == before, "短写恢复后描述符泄漏");
+}
+
+void test_partial_isolation(const fs::path& dir, int capacity) {
+    auto log = Log::get_instance();
+    const string prefix = "2024-01-01 00:00:00.123456 [error]: ";
+    const string original = prefix + "中文\n";
+    const int cut = static_cast<int>(prefix.size()) + 1;
+    for (bool shared : {false, true}) {
+        const string name = shared ? "Changed" : "Unrepaired";
+        const auto base = dir / ("2024_01_01_" + name);
+        const auto next = base.string() + ".1";
+        const auto fallback = dir / (name + ".stderr");
+        const string prior = prefix + "prior\n";
+        ofstream(base) << prior;
+        {
+            CaptureStderr capture(fallback);
+            check(log->init((dir / name).c_str(), false, 128, 10, capacity), "日志初始化失败");
+            fail_truncate = !shared;
+            external_append = shared;
+            fail_after = cut;
+            LOG_ERROR("中文");
+            log->flush();
+            fail_truncate = false;
+            // 新分卷仍不可用时继续整行降级，不能退回到已经损坏的旧卷。
+            fs::create_directory(next);
+            LOG_ERROR("等待换卷");
+            log->flush();
+            fs::remove(next);
+            LOG_ERROR("next");
+            log->shutdown();
+        }
+        const string damaged = prior + original.substr(0, cut) + (shared ? "other" : "");
+        check(contents(base) == damaged, "无法安全修复时改动了旧卷");
+        const auto output = contents(fallback);
+        check(output.find("partial record") != string::npos &&
+              output.find(original + prefix + "等待换卷\n") != string::npos,
+              "未提示残行或故障记录未完整降级");
+        check(contents(next) == prefix + "next\n", "后续记录未与残行隔离");
+        check(log->init((dir / name).c_str(), false, 128, 10, capacity), "日志重新打开失败");
+        LOG_ERROR("restart");
+        log->shutdown();
+        check(contents(base) == damaged && contents(next) == prefix + "next\n" + prefix + "restart\n",
+              "重启后向残行追加了记录");
+    }
+}
+
+void test_partial_concurrent(const fs::path& dir, int capacity) {
+    auto log = Log::get_instance();
+    const auto base = dir / "2024_01_01_Shared";
+    const auto fallback = dir / "shared.stderr";
+    const string prefix = "2024-01-01 00:00:00.123456 [error]: ";
+    ofstream(base) << "another writer\n";
+    const int busy = open(base.c_str(), O_WRONLY);
+    check(busy >= 0 && flock(busy, LOCK_EX | LOCK_NB) == 0, "无法占用原日志分卷");
+    constexpr int producers = 8, count = 256;
+    {
+        CaptureStderr capture(fallback);
+        check(log->init((dir / "Shared").c_str(), false, 128, 10000, capacity), "日志初始化失败");
+        fail_after = static_cast<int>(prefix.size()) + 1;
+        vector<future<void>> workers;
+        for (int i = 0; i < producers; ++i) {
+            workers.push_back(async(launch::async, [i] {
+                for (int n = 0; n < count; ++n)
+                    check(LOG_ERROR("中文 %d", i * count + n), "并发故障测试拒绝日志");
+            }));
+        }
+        for (auto& worker : workers)
+            worker.get();
+        log->shutdown();
+    }
+    close(busy);
+    check(contents(base) == "another writer\n", "改写了其他写入者持锁的分卷");
+    set<string> expected;
+    for (int n = 0; n < producers * count; ++n)
+        expected.insert(prefix + "中文 " + to_string(n));
+    for (const auto& path : {fallback, fs::path(base.string() + ".1")}) {
+        ifstream in(path);
+        string line;
+        while (getline(in, line)) {
+            if (path == fallback && line.rfind("Log ", 0) == 0)
+                continue; // 诊断和队列统计
+            check(!in.eof() && expected.erase(line) == 1, "并发故障后记录损坏或重复");
+        }
+        if (path == fallback)
+            check(expected.size() == producers * count - 1, "备用输出记录数异常");
+    }
+    check(expected.empty(), "并发故障后日志丢失");
+}
+
 void test_concurrent(const fs::path& dir, int capacity) {
     auto log = Log::get_instance();
     constexpr int producers = 8, per_thread = 1000, split = 113;
@@ -255,6 +403,15 @@ extern "C" int __wrap_gettimeofday(timeval* tv, void*) {
     return 0;
 }
 
+extern "C" int __real_ftruncate(int, off_t);
+extern "C" int __wrap_ftruncate(int fd, off_t size) {
+    if (fail_truncate) {
+        errno = EIO;
+        return -1;
+    }
+    return __real_ftruncate(fd, size);
+}
+
 extern "C" ssize_t __real_write(int, const void*, size_t);
 extern "C" ssize_t __wrap_write(int fd, const void* data, size_t size) {
     if (fd == STDERR_FILENO)
@@ -262,6 +419,19 @@ extern "C" ssize_t __wrap_write(int fd, const void* data, size_t size) {
     if (fd > STDERR_FILENO && disk_full) {
         errno = ENOSPC;
         return -1;
+    }
+    if (fd > STDERR_FILENO) {
+        const int limit = fail_after.exchange(0);
+        if (limit > 0) {
+            fail_after = -1;
+            return __real_write(fd, data, min(size, static_cast<size_t>(limit)));
+        }
+        if (limit < 0) {
+            if (external_append.exchange(false))
+                __real_write(fd, "other", 5);
+            errno = ENOSPC;
+            return -1;
+        }
     }
     if (fd > STDERR_FILENO && delay_write.exchange(false)) {
         entered.set_value();
@@ -283,6 +453,11 @@ int main(int argc, char** argv) try {
         test_backpressure(work.path, mode == "drain");
     } else if (mode == "utf8_sync" || mode == "utf8_async") {
         test_utf8(work.path, mode == "utf8_async" ? 2 : 0);
+    } else if (mode == "partial_sync" || mode == "partial_async") {
+        const int capacity = mode == "partial_async" ? 2 : 0;
+        test_partial_write(work.path, capacity);
+        test_partial_isolation(work.path, capacity);
+        test_partial_concurrent(work.path, capacity);
     } else {
         const int capacity = mode == "async" ? 2 : 0;
         test_rotation(work.path, capacity);

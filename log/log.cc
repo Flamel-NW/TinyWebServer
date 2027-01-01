@@ -10,6 +10,8 @@
 #include <future>
 #include <string>
 #include <string_view>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <thread>
 #include <unistd.h>
@@ -57,6 +59,68 @@ void finish_line(string& line, size_t prefix, int length) {
             line[i] = ' ';
     line.push_back('\n');
 }
+
+// 进度只属于当前输出。中途失败时返回已写字节数，并保留失败原因。
+size_t write_line(int fd, string_view line) {
+    size_t written = 0;
+    while (written < line.size()) {
+        const auto n = write(fd, line.data() + written, line.size() - written);
+        if (n > 0) {
+            written += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            if (n == 0)
+                errno = EIO;
+            break;
+        }
+    }
+    return written;
+}
+
+enum class Volume { Ready, Skip, Failed };
+
+// 普通文件在持有期间独占加锁。FIFO 等流式输出不检查尾部，也不能回退。
+Volume prepare_volume(int fd, const string& path, off_t& end) {
+    struct stat info{};
+    if (fstat(fd, &info) < 0)
+        return Volume::Failed;
+    end = -1;
+    if (!S_ISREG(info.st_mode))
+        return Volume::Ready;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0)
+        return errno == EWOULDBLOCK ? Volume::Skip : Volume::Failed;
+    end = lseek(fd, 0, SEEK_END);
+    if (end < 0)
+        return Volume::Failed;
+    if (end == 0)
+        return Volume::Ready;
+
+    // 重启或日期回切也不能续写残行。只在打开非空普通文件时读取最后一个字节。
+    const int reader = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (reader < 0)
+        return errno == EACCES ? Volume::Skip : Volume::Failed;
+    struct stat source{};
+    char last = 0;
+    const bool same = fstat(reader, &source) == 0 && info.st_dev == source.st_dev &&
+                      info.st_ino == source.st_ino && source.st_size == end;
+    const auto n = same ? pread(reader, &last, 1, end - 1) : 0;
+    const int error = n < 0 ? errno : EIO;
+    close(reader);
+    if (n != 1) {
+        errno = error;
+        return Volume::Failed;
+    }
+    return last == '\n' ? Volume::Ready : Volume::Skip;
+}
+
+bool undo_partial(int fd, off_t start, size_t written) {
+    // flock 是协作锁。文件长度或本次写入结束位置不符时，不动可能属于其他写入者的数据。
+    struct stat info{};
+    return start >= 0 && fstat(fd, &info) == 0 && info.st_nlink == 1 &&
+           info.st_size >= start && static_cast<size_t>(info.st_size - start) == written &&
+           lseek(fd, 0, SEEK_CUR) == info.st_size && ftruncate(fd, start) == 0;
+}
 }
 
 struct Log::State {
@@ -72,6 +136,8 @@ struct Log::State {
     string day;
     size_t part = 0;
     size_t lines = 0;
+    off_t end = -1;
+    bool incomplete = false;
     bool reported_failure = false;
 
     ~State() {
@@ -84,13 +150,27 @@ struct Log::State {
     }
 
     bool open_file(const string& date) {
-        // 写入出错后重开当前分卷，避免持续故障时每条记录都新建文件。
-        const size_t next = date != day ? 0 : part + (lines >= max_lines);
-        string path = directory + date + "_" + filename;
-        if (next)
-            path += "." + to_string(next);
-
-        int replacement = open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+        // 整条未写入或已成功回退时重试当前卷，只有残行无法安全清除时才强制换卷。
+        size_t next = date != day ? 0 : part + (lines >= max_lines || incomplete);
+        const string base = directory + date + "_" + filename;
+        int replacement;
+        off_t offset;
+        for (;; ++next) {
+            const string path = next ? base + "." + to_string(next) : base;
+            replacement = open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+            if (replacement < 0)
+                break;
+            const auto status = prepare_volume(replacement, path, offset);
+            if (status == Volume::Ready)
+                break;
+            const int error = errno;
+            close(replacement);
+            replacement = -1;
+            if (status == Volume::Failed) {
+                errno = error;
+                break;
+            }
+        }
         if (replacement < 0) {
             // 保留原文件和分卷号，下条记录再试。首次打开失败时使用标准错误流。
             if (!reported_failure)
@@ -102,6 +182,8 @@ struct Log::State {
         if (fd >= 0)
             close(fd);
         fd = replacement;
+        end = offset;
+        incomplete = false;
         if (date != day || next != part)
             lines = 0;
         day = date;
@@ -113,29 +195,26 @@ struct Log::State {
         const bool ready = (fd >= 0 && record.day == day && lines < max_lines) ||
                            open_file(record.day);
 
-        // 直接写描述符，处理短写；文件出错时将尚未写出的部分送往标准错误流。
-        string_view remaining(record.line);
-        while (!remaining.empty()) {
-            ssize_t n = write(fd >= 0 ? fd : STDERR_FILENO, remaining.data(), remaining.size());
-            if (n > 0) {
-                remaining.remove_prefix(static_cast<size_t>(n));
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else if (fd >= 0) {
-                if (!reported_failure)
-                    fprintf(stderr, "Log write failed (errno=%d), using stderr\n", errno);
-                reported_failure = true;
-                close(fd);
-                fd = -1;
-            } else {
+        if (fd >= 0) {
+            const size_t written = write_line(fd, record.line);
+            if (written == record.line.size()) {
+                if (end >= 0)
+                    end += static_cast<off_t>(written);
+                ++lines;
+                if (ready)
+                    reported_failure = false;
                 return;
             }
+            const int error = errno;
+            incomplete = written > 0 && !undo_partial(fd, end, written);
+            close(fd);
+            fd = -1;
+            if (!reported_failure || incomplete)
+                fprintf(stderr, "Log write failed (errno=%d)%s, replaying full record to stderr\n",
+                        error, incomplete ? ", partial record may remain in previous volume" : "");
+            reported_failure = true;
         }
-        if (fd >= 0) {
-            ++lines;
-            if (ready)
-                reported_failure = false;
-        }
+        write_line(STDERR_FILENO, record.line);
     }
 
     void consume() {

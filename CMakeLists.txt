@@ -87,14 +87,16 @@ if(BUILD_TESTING)
 
     add_executable(log_test tests/log_test.cc)
     target_link_libraries(log_test PRIVATE tiny_http)
-    target_link_options(log_test PRIVATE "-Wl,--wrap=gettimeofday" "-Wl,--wrap=write")
+    target_link_options(log_test PRIVATE "-Wl,--wrap=gettimeofday" "-Wl,--wrap=write" "-Wl,--wrap=ftruncate")
     add_test(NAME log_sync COMMAND log_test sync)
     add_test(NAME log_async COMMAND log_test async)
     add_test(NAME log_utf8_sync COMMAND log_test utf8_sync)
     add_test(NAME log_utf8_async COMMAND log_test utf8_async)
+    add_test(NAME log_partial_sync COMMAND log_test partial_sync)
+    add_test(NAME log_partial_async COMMAND log_test partial_async)
     add_test(NAME log_backpressure COMMAND log_test pressure)
     add_test(NAME log_shutdown_drain COMMAND log_test drain)
-    set_tests_properties(log_sync log_async log_utf8_sync log_utf8_async
+    set_tests_properties(log_sync log_async log_utf8_sync log_utf8_async log_partial_sync log_partial_async
         log_backpressure log_shutdown_drain PROPERTIES TIMEOUT 30)
 
     # 需要独立的真实 MySQL 实例，由 tests/database_integration.py 运行。
