@@ -137,7 +137,7 @@ struct Log::State {
     size_t part = 0;
     size_t lines = 0;
     off_t end = -1;
-    bool incomplete = false;
+    bool skip_volume = false;
     bool reported_failure = false;
 
     ~State() {
@@ -150,8 +150,7 @@ struct Log::State {
     }
 
     bool open_file(const string& date) {
-        // 整条未写入或已成功回退时重试当前卷，只有残行无法安全清除时才强制换卷。
-        size_t next = date != day ? 0 : part + (lines >= max_lines || incomplete);
+        size_t next = date != day ? 0 : part + (lines >= max_lines || skip_volume);
         const string base = directory + date + "_" + filename;
         int replacement;
         off_t offset;
@@ -183,7 +182,7 @@ struct Log::State {
             close(fd);
         fd = replacement;
         end = offset;
-        incomplete = false;
+        skip_volume = false;
         if (date != day || next != part)
             lines = 0;
         day = date;
@@ -206,7 +205,9 @@ struct Log::State {
                 return;
             }
             const int error = errno;
-            incomplete = written > 0 && !undo_partial(fd, end, written);
+            const bool incomplete = written > 0 && !undo_partial(fd, end, written);
+            // 已到文件大小上限时换卷。空卷连一条都装不下时避免反复新建空文件。
+            skip_volume = incomplete || (error == EFBIG && end > 0);
             close(fd);
             fd = -1;
             if (!reported_failure || incomplete)

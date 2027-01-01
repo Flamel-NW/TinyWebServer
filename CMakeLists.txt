@@ -30,6 +30,7 @@ target_include_directories(tiny_config PUBLIC config)
 
 add_library(tiny_server STATIC
     ./utils/utils.cc
+    ./server/listener_log.cc
     ./server/server.cc
     ./timer/timer.cc
 )

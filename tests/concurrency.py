@@ -42,12 +42,12 @@ def get_page(port, path, barrier=None, wait_close=False):
 
 
 @contextlib.contextmanager
-def server(binary, actor, mode, cwd=ROOT, extra_args=()):
+def server(binary, actor, mode, cwd=ROOT, extra_args=(), *, stderr=None):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
     cmd = [str(binary), "-p", str(port), "-a", str(actor), "-m", str(mode), "-l", "1", *extra_args]
-    proc = subprocess.Popen(cmd, cwd=cwd)
+    proc = subprocess.Popen(cmd, cwd=cwd, stderr=stderr)
     try:
         for _ in range(150):
             if proc.poll() is not None:

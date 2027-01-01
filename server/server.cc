@@ -38,6 +38,8 @@ Server::Server(const Config& config, const sigset_t& stop_signals)
                                    config.write_log ? 800 : 0))
         throw runtime_error("Cannot initialize server log");
 
+    if (!config.close_log)
+        listener_log_.emplace();
     thread_pool_ = make_unique<ThreadPool>(config.thread_pool_size);
 }
 
@@ -53,6 +55,7 @@ Server::~Server() {
     // 工作线程最后一次投递完成结果前，连接、完成队列和 eventfd 均须有效。
     db_pool_.shutdown();
     thread_pool_->shutdown();
+    listener_log_.reset();
     // 所有日志生产者退出后再排空队列并回收写线程。
     Log::get_instance()->shutdown();
     while (!connections_.empty()) {
@@ -104,7 +107,8 @@ void Server::schedule_accept_retry(int error) {
     accept_backoff_ = clamp(accept_backoff_ * 2, chrono::milliseconds(10), chrono::milliseconds(250));
     accept_retry_.expire = TimerUtil::Clock::now() + accept_backoff_;
     timers_.add_timer(&accept_retry_);
-    LOG_ERROR("Listener error %d, retry in %ld ms", error, static_cast<long>(accept_backoff_.count()));
+    if (listener_log_)
+        listener_log_->record(error, accept_backoff_);
 }
 
 void Server::event_loop() {

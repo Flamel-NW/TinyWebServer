@@ -8,6 +8,8 @@ import fcntl
 import http.client
 import os
 from pathlib import Path
+import resource
+import select
 import secrets
 import signal
 import socket
@@ -465,6 +467,37 @@ def check_log_shutdown(binary, work, actor, async_log):
           flush=True)
 
 
+def check_file_size_limit(binary, work, async_log):
+    # 限制只施加在本次服务子进程，保留可写的备用输出。
+    logdir = work / f"size-limit-{async_log}"
+    logdir.mkdir()
+    path = logdir / time.strftime("%Y_%m_%d_ServerLog")
+    limit = 1024 * 1024
+    original = b"x" * (limit - 38) + b"\n"
+    path.write_bytes(original)
+    with tempfile.TemporaryFile() as errors:
+        with server(binary, 0, 3, logdir, ("-l", "0", "-w", str(async_log)), stderr=errors) as (proc, port):
+            resource.prlimit(proc.pid, resource.RLIMIT_CORE, (0, 0))
+            resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, (limit, limit))
+            sql("REVOKE SELECT ON tws_test.user FROM 'tws_app'@'localhost'")
+            try:
+                for _ in range(2):
+                    require(post(port, secrets.token_hex(8), secrets.token_hex()) == 500,
+                            "未触发文件大小限制下的错误日志")
+            finally:
+                sql("GRANT SELECT ON tws_test.user TO 'tws_app'@'localhost'")
+            get_page(port, "/", wait_close=True)
+        errors.seek(0)
+        replay = errors.read().decode("utf-8")
+    require(path.read_bytes() == original, "文件超限后没有精确撤销残行")
+    marker = "Account operation=login result=error\n"
+    require(replay.count(marker) == 1 and f"errno={errno.EFBIG}" in replay,
+            "文件超限时未向标准错误流完整重放")
+    next_volume = Path(str(path) + ".1").read_text()
+    require(next_volume.count("\n") == 1 and next_volume.endswith(marker), "文件超限后未换卷恢复")
+    print(f"异步日志={async_log} 文件超限后存活、回退、重放和换卷通过", flush=True)
+
+
 def check_signal_during_log_drain(binary, work):
     # 用填满的 FIFO 暂停异步写线程，确保第二个停止信号落在工作线程退出之后。
     logdir = work / "signal-logs"
@@ -544,6 +577,58 @@ def check_accept_retry(binary, actor):
     print(f"actor={actor} 四种触发模式单连接恢复、连续接入错误退避及 epoll 等待次数通过", flush=True)
 
 
+def check_accept_log_pressure(binary, work, actor, async_log):
+    # 一个请求线程，避免把日志等待转移给工作池后误判为事件循环已恢复。
+    logdir = work / f"listener-log-{actor}-{async_log}"
+    logdir.mkdir()
+    path = logdir / time.strftime("%Y_%m_%d_ServerLog")
+    os.mkfifo(path)
+    fill = 801 if async_log else 0
+    failures = [errno.EMFILE, errno.ENFILE, errno.ENOBUFS]
+    (logdir / "accept.steps").write_text("0 " * (2 + fill) + " ".join(map(str, failures)))
+    extra = ("-t", "1", "-l", "0", "-w", str(async_log))
+    with ExitStack() as stack:
+        fifo = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        stack.callback(os.close, fifo)
+        capacity = fcntl.fcntl(fifo, fcntl.F_GETPIPE_SZ)
+        require(os.write(fifo, b"x" * capacity) == capacity, "无法暂停日志输出")
+        records = bytearray()
+        with server(binary.with_name("accept_retry_test"), actor, 3, logdir, extra) as (proc, port):
+            try:
+                with socket.create_connection((HOST, port), timeout=2) as active:
+                    request_home(active, keep_alive=True)
+                    if fill:
+                        # 写线程持有一条，另 800 条占满队列。
+                        sql("REVOKE SELECT ON tws_test.user FROM 'tws_app'@'localhost'")
+                        try:
+                            for _ in range(fill):
+                                require(post(port, secrets.token_hex(8), secrets.token_hex()) == 500,
+                                        "未能填满异步日志队列")
+                        finally:
+                            sql("GRANT SELECT ON tws_test.user TO 'tws_app'@'localhost'")
+                    with socket.create_connection((HOST, port), timeout=2) as waiting:
+                        request_home(waiting)
+                    request_home(active, keep_alive=True)
+                    proc.terminate()
+                    require(not active.recv(1), "日志背压下未及时处理停止信号")
+            finally:
+                require(os.read(fifo, capacity) == b"x" * capacity, "日志管道初始内容不符")
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if select.select([fifo], [], [], .05)[0]:
+                        records.extend(os.read(fifo, 65536))
+                    elif proc.poll() is not None:
+                        break
+        rows = records.decode("utf-8").splitlines()
+        reports = [row for row in rows if "Listener error" in row]
+        require(sum("Account operation=" in row for row in rows) == fill, "异步队列未排空")
+        require(reports and f"Listener error {failures[-1]}," in reports[-1] and
+                f"total={len(failures)} " in reports[-1] and
+                sum(int(row.split("count=")[1].split()[0]) for row in reports) == len(failures),
+                "接入错误合并后计数或最后的错误码不符")
+    print(f"actor={actor} 异步日志={async_log} 日志背压下监听恢复、长连接、停机及错误计数通过", flush=True)
+
+
 def check_accept_shutdown(binary, actor):
     # 保持一条长连接，在另一条连接连续接入失败期间继续请求首页。
     errors = [0] + [errno.EMFILE] * 32
@@ -618,6 +703,10 @@ def main():
                 for async_log in (0, 1):
                     check_log_shutdown(binary, work, actor, async_log)
             if args.full:
+                for async_log in (0, 1):
+                    check_file_size_limit(binary, work, async_log)
+                    for actor in (0, 1):
+                        check_accept_log_pressure(binary, work, actor, async_log)
                 check_signal_during_log_drain(binary, work)
                 for script, flag in (("http_integration.py", "--accounts"), ("concurrency.py", "--timeouts")):
                     subprocess.run([sys.executable, "-B", TESTS / script, binary, flag], check=True, timeout=180)

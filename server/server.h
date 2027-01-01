@@ -2,6 +2,7 @@
 #define SERVER_H
 
 #include "http_conn.h"
+#include "listener_log.h"
 #include "request_task.h"
 #include "thread_pool.h"
 #include "timer.h"
@@ -88,6 +89,7 @@ private:
     std::deque<Completion> completions_;
     ConnPool db_pool_;
     UserStore users_;
+    std::optional<ListenerLog> listener_log_;
     std::unique_ptr<ThreadPool> thread_pool_;
 };
 

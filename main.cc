@@ -1,6 +1,7 @@
 #include "config.h"
 #include "server.h"
 
+#include <cerrno>
 #include <cstdlib>
 #include <iostream>
 #include <pthread.h>
@@ -21,7 +22,9 @@ int main(int argc, char* argv[]) try {
     const int err = pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
     if (err)
         throw std::system_error(err, std::generic_category(), "pthread_sigmask");
-    signal(SIGPIPE, SIG_IGN);
+    // 让断开的客户端和达到文件大小上限的日志分别走 EPIPE 和 EFBIG 错误路径。
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR || signal(SIGXFSZ, SIG_IGN) == SIG_ERR)
+        throw std::system_error(errno, std::generic_category(), "signal");
     Server server(config, stop_signals);
     server.event_listen();
     server.event_loop();
