@@ -1,16 +1,14 @@
-# TinyWebServer-Cpp
+# TinyWebServer
 
-借鉴了[TinyWebServer](https://github.com/qinguoyi/TinyWebServer)这个项目
+[仓库首页](https://github.com/Flamel-NW/TinyWebServer) · **[C++ 版（`master`）](https://github.com/Flamel-NW/TinyWebServer/tree/master)** · [Rust 版（`rust`）](https://github.com/Flamel-NW/TinyWebServer/tree/rust)
 
-改善了编码风格，进行了一定的改良和创新
-
---- 
+C++ 版是面向 Linux 的轻量级 Web 服务器，使用 epoll 和线程池处理并发请求。项目借鉴了 [qinguoyi/TinyWebServer](https://github.com/qinguoyi/TinyWebServer)。
 
 ## 构建和验证
 
 需要 Linux、CMake 3.16+、支持 C++17 的编译器、MySQL 8 客户端开发库、pkg-config 和 libsodium 1.0.15+。Ubuntu 下的开发包包括 `libmysqlclient-dev` 和 `libsodium-dev`。CMake 通过 pkg-config 查找 `mysqlclient` 和 `libsodium`，通过 `Threads` 查找线程库。
 
-在 C++ 仓库根目录的同一个 Bash 终端中执行以下示例。单配置生成器未指定类型时默认使用 Debug，可通过 `compile_commands.json` 核对实际编译选项。
+检出 `master` 分支后，在仓库根目录的同一个 Bash 终端中执行以下示例。单配置生成器未指定类型时默认使用 Debug，可通过 `compile_commands.json` 核对实际编译选项。
 
 构建和联调循环在子 Shell 中执行，任一步失败都会停止后续步骤并返回该步的退出码，当前终端仍可使用。CTest 在对应构建目录内运行，兼容 CMake 3.16。其中 `readme_commands` 测试使用 Bash 和 awk 检查本文示例的工作目录、执行顺序和退出码。
 
@@ -180,7 +178,3 @@ python3 -B tests/benchmark.py "$cpp_build/Debug/TinyWebServer" "$cpp_build/Relea
 ```
 
 混合测试的首页 P99 包括 TCP 建连、读取完整响应和等待服务端 EOF 的时间。脚本核对正文、短连接文件描述符回收和原长连接复用。可在新版程序路径前添加旧版程序路径，逐轮交换测试顺序。`--full` 联调也会在两种并发模型下运行小规模混合测试。
-
----
-
-[TinyWebServer-Rust](https://github.com/Flamel-NW/TinyWebServer-Rust): 一个Rust实现的简易版本
