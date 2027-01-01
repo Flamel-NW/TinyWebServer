@@ -17,6 +17,13 @@ cmake --build "$cpp_build" --parallel
 ctest --test-dir "$cpp_build" --output-on-failure
 ```
 
+如果是刚克隆的仓库，`build/` 下只有静态资源，也可以直接用 Make 构建。若该目录已有其他路径生成的 CMake 缓存，请使用上面的独立构建目录。
+
+```bash
+cpp_build="$PWD/build"
+(cd build/ && cmake .. && make)
+```
+
 安装 Python 3、`mysql` 和 `mysqld` 后，可一条命令验证数据库、HTTP 和并发行为。脚本在私有临时目录初始化 MySQL 8，禁用数据库网络监听，生成随机应用口令，测试结束自动停止进程并清理数据。省略 `--full` 可单独验证数据库和账户。
 
 ```bash
