@@ -58,6 +58,10 @@ target_link_libraries(migrate_users PRIVATE tiny_http)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_test(NAME readme_commands COMMAND bash
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/readme_test.sh" "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
+    set_tests_properties(readme_commands PROPERTIES TIMEOUT 10)
+
     add_executable(config_test tests/config_test.cc)
     target_link_libraries(config_test PRIVATE tiny_config)
     add_test(NAME config_validation COMMAND config_test)
@@ -84,9 +88,12 @@ if(BUILD_TESTING)
     target_link_options(log_test PRIVATE "-Wl,--wrap=gettimeofday" "-Wl,--wrap=write")
     add_test(NAME log_sync COMMAND log_test sync)
     add_test(NAME log_async COMMAND log_test async)
+    add_test(NAME log_utf8_sync COMMAND log_test utf8_sync)
+    add_test(NAME log_utf8_async COMMAND log_test utf8_async)
     add_test(NAME log_backpressure COMMAND log_test pressure)
     add_test(NAME log_shutdown_drain COMMAND log_test drain)
-    set_tests_properties(log_sync log_async log_backpressure log_shutdown_drain PROPERTIES TIMEOUT 30)
+    set_tests_properties(log_sync log_async log_utf8_sync log_utf8_async
+        log_backpressure log_shutdown_drain PROPERTIES TIMEOUT 30)
 
     # 需要独立的真实 MySQL 实例，由 tests/database_integration.py 运行。
     add_executable(db_pool_test tests/db_pool_test.cc)

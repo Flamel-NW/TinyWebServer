@@ -43,8 +43,12 @@ void finish_line(string& line, size_t prefix, int length) {
     } else if (static_cast<size_t>(length) > available) {
         constexpr string_view marker = "[truncated]";
         const auto count = min(marker.size(), available);
-        line.resize(line.size() - 1);
-        line.replace(line.size() - count, count, marker.substr(0, count));
+        // 先给标记和换行留出空间。首个舍弃字节若为 UTF-8 续字节，退到该字符开头。
+        size_t end = prefix + available - count;
+        while (end > prefix && (static_cast<unsigned char>(line[end]) & 0xc0) == 0x80)
+            --end;
+        line.resize(end);
+        line.append(marker.substr(0, count));
     } else {
         line.resize(prefix + length);
     }

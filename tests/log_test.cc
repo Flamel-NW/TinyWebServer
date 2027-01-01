@@ -10,6 +10,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <sys/time.h>
@@ -146,6 +147,41 @@ void test_format(const fs::path& dir, int capacity) {
     check(log->init("Limit", true) && !LOG_INFO("disabled"), "关闭日志后仍接收记录");
 }
 
+void test_utf8(const fs::path& dir, int capacity) {
+    const int limit = 2000;
+    const string prefix = "2024-01-01 00:00:00.123456 [error]: ";
+    const string marker = "[truncated]";
+    const auto available = limit - prefix.size() - 1;
+    const auto cut = available - marker.size();
+    auto log = Log::get_instance();
+    check(log->init((dir / "Utf8").c_str(), false, limit, 100, capacity), "UTF-8 日志初始化失败");
+    short_write = true;
+    string expected;
+    auto record = [&](const string& input, const string& body) {
+        check(LOG_ERROR("%s", input.c_str()), "UTF-8 日志写入失败");
+        expected += prefix + body + '\n';
+    };
+
+    // 复现默认行长下 900 个汉字的截断，并检查每种字符内的所有切点。
+    string chinese;
+    for (int i = 0; i < 900; ++i)
+        chinese += "字";
+    record(chinese, chinese.substr(0, cut / 3 * 3) + marker);
+    for (const string token : {"é", "中", "🚀"}) {
+        for (size_t split = 0; split < token.size(); ++split) {
+            const string kept = string(cut - split - token.size(), 'a') + token;
+            record(kept + token + string(marker.size(), 'b'), kept + marker);
+        }
+        const string exact = string(available - token.size(), 'x') + token;
+        record(exact, exact);
+    }
+    log->shutdown();
+    short_write = false;
+    ifstream file(dir / "2024_01_01_Utf8", ios::binary);
+    const string actual((istreambuf_iterator<char>(file)), {});
+    check(actual == expected, "UTF-8 日志截断位置、标记、长度或换行不正确");
+}
+
 void test_concurrent(const fs::path& dir, int capacity) {
     auto log = Log::get_instance();
     constexpr int producers = 8, per_thread = 1000, split = 113;
@@ -245,6 +281,8 @@ int main(int argc, char** argv) try {
     const string mode = argv[1];
     if (mode == "pressure" || mode == "drain") {
         test_backpressure(work.path, mode == "drain");
+    } else if (mode == "utf8_sync" || mode == "utf8_async") {
+        test_utf8(work.path, mode == "utf8_async" ? 2 : 0);
     } else {
         const int capacity = mode == "async" ? 2 : 0;
         test_rotation(work.path, capacity);

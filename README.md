@@ -10,15 +10,18 @@
 
 需要 Linux、CMake 3.16+、支持 C++17 的编译器、MySQL 8 客户端开发库、pkg-config 和 libsodium 1.0.15+。Ubuntu 下的开发包包括 `libmysqlclient-dev` 和 `libsodium-dev`。CMake 通过 pkg-config 查找 `mysqlclient` 和 `libsodium`，通过 `Threads` 查找线程库。
 
-在 C++ 仓库根目录执行以下命令。单配置生成器未指定类型时默认使用 Debug，可通过 `compile_commands.json` 核对实际编译选项。
+在 C++ 仓库根目录的同一个 Bash 终端中执行以下示例。单配置生成器未指定类型时默认使用 Debug，可通过 `compile_commands.json` 核对实际编译选项。
+
+构建和联调循环在子 Shell 中执行，任一步失败都会停止后续步骤并返回该步的退出码，当前终端仍可使用。CTest 在对应构建目录内运行，兼容 CMake 3.16。其中 `readme_commands` 测试使用 Bash 和 awk 检查本文示例的工作目录、执行顺序和退出码。
 
 ```bash
-cpp_build="$(mktemp -d)"
-for mode in Debug Release; do
-    cmake -S . -B "$cpp_build/$mode" -DCMAKE_BUILD_TYPE="$mode" &&
-    cmake --build "$cpp_build/$mode" --parallel &&
-    ctest --test-dir "$cpp_build/$mode" --output-on-failure || break
-done
+cpp_build="$(mktemp -d)" && (
+    for mode in Debug Release; do
+        cmake -S . -B "$cpp_build/$mode" -DCMAKE_BUILD_TYPE="$mode" || exit "$?"
+        cmake --build "$cpp_build/$mode" --parallel || exit "$?"
+        (cd "$cpp_build/$mode" && ctest --output-on-failure) || exit "$?"
+    done
+)
 ```
 
 如果刚克隆的仓库中 `build/` 只有静态资源，也可在该目录执行 `cmake .. -DCMAKE_BUILD_TYPE=Release && make`。下文的路径按独立构建目录编写。有旧路径的 CMake 缓存时请使用独立目录，保留 `build/root/`。
@@ -30,9 +33,11 @@ done
 安装 Python 3、`mysql` 和 `mysqld` 后，可运行联调测试。脚本在私有临时目录初始化 MySQL 8，禁用数据库网络监听，生成随机应用口令，结束后自动清理。默认覆盖旧表迁移、部分连接失效、注册期间停机和并发日志。`--full` 还会检查下载排空与超时、HTTP 行为和两种并发模型下的四种触发模式。
 
 ```bash
-for mode in Debug Release; do
-    python3 -B tests/database_integration.py "$cpp_build/$mode/TinyWebServer" --full || break
-done
+(
+    for mode in Debug Release; do
+        python3 -B tests/database_integration.py "$cpp_build/$mode/TinyWebServer" --full || exit "$?"
+    done
+)
 ```
 
 ## 数据库与凭据
@@ -94,11 +99,15 @@ HTTP/1.1 请求带有 `Expect: 100-continue` 和正的 `Content-Length` 时，�
 
 默认同步写入，`-w 1` 使用异步写线程，`-l 1` 关闭日志。日志位于进程工作目录，按本地日期命名为 `YYYY_MM_DD_ServerLog`。每天首个文件使用原名，同一进程内每写满 800000 条切换至 `.1`、`.2` 等分卷。重启后从当天原文件追加，行数重新计数。
 
-- 每条日志最多 2000 字节（含时间、级别和换行）。超长正文以 `[truncated]` 结尾，格式化失败记录 `[format error]`。轮转失败时继续使用旧文件，文件不可写时改用标准错误流，后续写入会重试。
+- 每条日志最多 2000 字节（含时间、级别、截断标记和换行）。格式化正文恰好达到上限时完整保留。超出时先为 `[truncated]` 和换行保留空间，再退到完整的 UTF-8 码点边界。调用方应提供有效的 UTF-8 文本。格式化失败记录 `[format error]`。轮转失败时继续使用旧文件，文件不可写时改用标准错误流，后续写入会重试。
 - 异步队列可容纳 800 条。队满时生产者等待空位，写入慢会延长调用耗时。可通过 `Log::get_instance()->full_waits()` 查询等待次数，停机时若有等待也会输出到标准错误流。通用队列的 `push` 在队满时立即返回失败，`wait_push` 才会等待。
 - `flush()` 等待之前的记录完成系统写入，不执行磁盘同步。收到 SIGTERM 或 SIGINT 后，服务先回收工作线程，再排空日志队列、回收写线程并关闭文件。
 
-使用 `ctest --test-dir "$cpp_build/Debug" -R 'queue_|log_' --output-on-failure` 单独运行日志和队列测试，无需数据库。
+以下命令单独运行日志和队列测试，无需数据库。
+
+```bash
+(cd "$cpp_build/Debug" && ctest -R 'queue_|log_' --output-on-failure)
+```
 
 ## 运行参数
 

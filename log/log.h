@@ -17,6 +17,7 @@ public:
     // buf_size 为含前缀和换行的单行字节上限。队列容量为 0 时同步输出。
     bool init(const char* filename, bool close_log = false, int buf_size = 8192,
               int max_lines = 5000000, int max_queue_size = 0);
+    // 格式化正文为有效 UTF-8 时，超长行只在完整码点之间截断。
     bool write_log(int level, const char* format, ...) __attribute__((format(printf, 3, 4)));
 
     // flush 等待之前接收的记录写入系统。shutdown 还会停止接收、排空并回收写线程。
