@@ -120,7 +120,8 @@ if(BUILD_TESTING)
 
     add_test(NAME web_root_contents COMMAND "${CMAKE_COMMAND}" -Dverify=ON -P "${web_step}")
     add_test(NAME web_root_incremental COMMAND "${CMAKE_COMMAND}"
-        "-Dweb_sync=${web_sync}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/web_root_test.cmake")
+        "-Dweb_sync=${web_sync}" "-Dhttp_test=$<TARGET_FILE:http_test>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/web_root_test.cmake")
     set_tests_properties(web_root_contents web_root_incremental PROPERTIES TIMEOUT 30)
 
     add_executable(http_test tests/http_test.cc)
@@ -128,8 +129,9 @@ if(BUILD_TESTING)
     target_link_libraries(http_test PRIVATE tiny_http)
     target_link_options(http_test PRIVATE "-Wl,--wrap=writev")
     add_test(NAME http_parser COMMAND http_test parser)
+    add_test(NAME http_home COMMAND http_test home)
     add_test(NAME http_segmented_io COMMAND http_test io)
     add_test(NAME http_expect_continue COMMAND http_test expect)
-    set_tests_properties(http_parser http_segmented_io http_expect_continue PROPERTIES
+    set_tests_properties(http_parser http_home http_segmented_io http_expect_continue PROPERTIES
         TIMEOUT 10 WORKING_DIRECTORY "$<TARGET_FILE_DIR:TinyWebServer>")
 endif()

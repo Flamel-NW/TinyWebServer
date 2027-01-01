@@ -111,17 +111,23 @@ void test_expect() {
           "不支持的期望应被拒绝");
 }
 
-void test_connection(bool et, bool mapped, bool expect = false) {
+enum class Page { Picture, Icon, Home };
+
+void test_connection(bool et, Page target, bool expect = false) {
     DocumentRoot root("root");
-    std::ifstream file(mapped ? "root/favicon.ico" : "root/picture.html", std::ios::binary);
+    const char* path = target == Page::Icon ? "root/favicon.ico" :
+                       target == Page::Home ? "root/judge.html" : "root/picture.html";
+    std::ifstream file(path, std::ios::binary);
     check(file.good(), "无法读取测试页面");
     string page((std::istreambuf_iterator<char>(file)), {});
-    const string body = mapped ? "" : "view=photo";
-    string headers = mapped ? "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                            : form_header("/5", body.size());
+    check(!page.empty(), "测试页面为空");
+    const string body = target == Page::Picture ? "view=photo" : "";
+    string headers = target == Page::Picture ? form_header("/5", body.size()) :
+                     target == Page::Home ? "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" :
+                                            "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n";
     if (expect)
         headers.insert(headers.size() - 2, "Expect: 100-continue\r\n");
-    const string mime = mapped ? "image/x-icon" : "text/html; charset=utf-8";
+    const string mime = target == Page::Icon ? "image/x-icon" : "text/html; charset=utf-8";
     for (size_t cut = 0; cut <= body.size(); ++cut) {
         int fd[2];
         check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd) == 0, "socketpair 失败");
@@ -150,7 +156,7 @@ void test_connection(bool et, bool mapped, bool expect = false) {
         check(action == Action::Write, "完整请求未切换写事件");
         output.clear();
         write_calls = 0;
-        while (action == Action::Write && write_calls < 1000)
+        while (action == Action::Write && write_calls < page.size() + 256)
             action = conn.write();
         check(action == Action::Read && write_calls > 4, "短写或重挂失败");
         check(output == "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(page.size()) +
@@ -165,14 +171,17 @@ void test_connection(bool et, bool mapped, bool expect = false) {
 int main(int argc, char** argv) try {
     if (argc == 2 && string(argv[1]) == "parser")
         test_parser();
-    else if (argc == 2 && string(argv[1]) == "expect") {
+    else if (argc == 2 && string(argv[1]) == "home") {
+        for (bool et : {false, true})
+            test_connection(et, Page::Home);
+    } else if (argc == 2 && string(argv[1]) == "expect") {
         test_expect();
         for (bool et : {false, true})
-            test_connection(et, false, true);
+            test_connection(et, Page::Picture, true);
     } else if (argc == 2 && string(argv[1]) == "io") {
         for (bool et : {false, true}) {
-            test_connection(et, false);
-            test_connection(et, true);
+            test_connection(et, Page::Picture);
+            test_connection(et, Page::Icon);
         }
     } else {
         return 1;
