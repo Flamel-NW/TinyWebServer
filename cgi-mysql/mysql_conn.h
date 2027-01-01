@@ -6,6 +6,10 @@
 #include <chrono>
 #include <memory>
 
+// 离线工具独占连接，释放时直接关闭，迁移会话设置不会进入服务连接池。
+using MysqlConnection = std::unique_ptr<MYSQL, decltype(&mysql_close)>;
+MysqlConnection open_migration_connection();
+
 class ConnPool {
     struct State;
     struct Return {

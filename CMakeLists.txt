@@ -99,6 +99,9 @@ if(BUILD_TESTING)
     # 需要独立的真实 MySQL 实例，由 tests/database_integration.py 运行。
     add_executable(db_pool_test tests/db_pool_test.cc)
     target_link_libraries(db_pool_test PRIVATE tiny_http)
+    add_executable(migration_commit_test cgi-mysql/migrate_users.cc tests/migration_commit_test.cc)
+    target_link_libraries(migration_commit_test PRIVATE tiny_http)
+    target_link_options(migration_commit_test PRIVATE "-Wl,--wrap=mysql_commit")
 
     add_test(NAME web_root_contents COMMAND "${CMAKE_COMMAND}" -Dverify=ON -P "${web_step}")
     add_test(NAME web_root_incremental COMMAND "${CMAKE_COMMAND}"

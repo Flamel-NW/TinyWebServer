@@ -129,17 +129,110 @@ def check_startup(binary, work, db_password):
     print("配置缺失、参数错误、数据库不可用、缺表、旧表、无唯一索引和空表通过", flush=True)
 
 
+def legacy(rows):
+    # 使用十六进制传输合成字段，保持转义符及原始字节不变。
+    values = ",".join(f"(X'{n.encode().hex()}', X'{p.encode().hex()}')" for n, p in rows)
+    sql("DELETE FROM user_legacy; INSERT INTO user_legacy VALUES " + values)
+
+
+def check_migration_charset(binary):
+    secret = secrets.token_hex(12)
+    accounts = [("ascii", secret), ("中文名🌐", secret), ("password+%20", "中文🌐+%20" + secret)]
+    expected = sorted(n.encode().hex().upper() for n, _ in accounts)
+    for charset, mode in (("latin1", "raw"), ("latin1", "form"), ("utf8mb4", "raw")):
+        sql(f"DELETE FROM user_legacy; ALTER TABLE user_legacy CONVERT TO CHARACTER SET {charset}")
+        rows = accounts if mode == "raw" else [(quote_plus(n), quote_plus(p)) for n, p in accounts]
+        legacy(rows)
+        source = sorted(n.encode().hex().upper() + "\t" + p.encode().hex().upper() for n, p in rows)
+        query = "SELECT HEX(username), HEX(passwd) FROM user_legacy"
+        require(sorted(sql(query).splitlines()) == source, "旧表中的测试字节与预期不符")
+        subprocess.run([binary.with_name("migrate_users"), "--source", mode], check=True, timeout=15)
+        require(sorted(sql(query).splitlines()) == source, "迁移改变了旧表内容")
+        require(sorted(sql("SELECT HEX(username) FROM user").splitlines()) == expected,
+                f"{charset}/{mode} 迁移后的用户名与输入字节不一致")
+        with server(binary, 0, 0) as (_, port):
+            for account in accounts:
+                require(post(port, *account) == "welcome", f"{charset}/{mode} 原始输入登录失败")
+        sql("DELETE FROM user")
+    print("旧表 latin1 和 utf8mb4 字节、表单解码、中文用户名和中文密码登录通过", flush=True)
+
+
+def check_migration_timeout(binary):
+    accounts = [(f"legacy{i:02d}", secrets.token_hex(12)) for i in range(60)]
+    legacy(accounts)
+    for actor, mode in enumerate(("raw", "form")):
+        # 仅修改本脚本启动的临时实例，让新建连接继承 1 秒空闲超时。
+        original = int(sql("SELECT @@GLOBAL.wait_timeout"))
+        try:
+            sql("SET GLOBAL wait_timeout=1")
+            subprocess.run([binary.with_name("migrate_users"), "--source", mode], check=True, timeout=60)
+            require(sql("SELECT @@GLOBAL.wait_timeout") == "1", "迁移修改了全局超时")
+        finally:
+            sql(f"SET GLOBAL wait_timeout={original}")
+        for table in ("user_legacy", "user"):
+            require(sql(f"SELECT username FROM {table} ORDER BY username").splitlines() ==
+                    [name for name, _ in accounts], f"{mode} 短超时迁移后 {table} 行不完整")
+        with server(binary, actor, 3, extra_args=("-t", "4", "-c", "2")) as (_, port), \
+                ThreadPoolExecutor(max_workers=4) as pool:
+            pages = list(pool.map(lambda account: post(port, *account), accounts))
+            require(pages == ["welcome"] * len(accounts), f"{mode} 短超时迁移后并发登录失败")
+        sql("DELETE FROM user")
+    print("1 秒空闲超时下 raw 和 form 各 60 行完整迁移、原表保留和全部账户并发登录通过", flush=True)
+
+
+def check_migration_stream(binary):
+    tool = binary.with_name("migrate_users")
+    accounts = [(name, secrets.token_hex(12)) for name in ("one", "two", "three")]
+    legacy(accounts)
+    # 同一会话先预检三行。第二遍返回首行后，分别模拟读取失败、少行和完整发送后超时。
+    cases = [
+        ("SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='read interrupted'", b"Error reading user_legacy"),
+        ("RETURN FALSE", b"Incomplete legacy snapshot"),
+        ("SET SESSION wait_timeout=1", None),
+    ]
+    for action, error in cases:
+        sql(f"""
+            RENAME TABLE user_legacy TO source_rows;
+            DELIMITER //
+            CREATE FUNCTION include_row(n VARCHAR(100)) RETURNS BOOLEAN NOT DETERMINISTIC NO SQL
+            BEGIN
+                SET @seen = COALESCE(@seen, 0) + 1;
+                IF @seen >= 5 THEN
+                    {action};
+                END IF;
+                RETURN TRUE;
+            END//
+            DELIMITER ;
+            CREATE VIEW user_legacy AS SELECT * FROM source_rows WHERE include_row(username);
+        """)
+        try:
+            if error:
+                expect_failure(tool, error, "--source", "raw")
+                require(sql("SELECT COUNT(*) FROM user") == "0", "第二遍读取不完整时未回滚")
+            else:
+                # 强制覆盖读会话自身的超时。服务器发完小结果集后，写入故意停顿超过 1 秒。
+                sql("CREATE TRIGGER slow_writer BEFORE INSERT ON user FOR EACH ROW "
+                    "SET @delay=IF(NEW.username='two', SLEEP(1.5), 0)")
+                subprocess.run([tool, "--source", "raw"], check=True, timeout=15)
+                require(sql("SELECT COUNT(*) FROM user") == "3", "读完后只读连接失效导致写入丢失")
+                sql("DELETE FROM user")
+        finally:
+            sql("DROP TRIGGER IF EXISTS slow_writer; DROP VIEW user_legacy; "
+                "DROP FUNCTION include_row; RENAME TABLE source_rows TO user_legacy")
+        require(sql("SELECT COUNT(*) FROM user_legacy") == "3", "迁移改变了旧表")
+    # 测试程序在写事务真实提交后模拟应答丢失。工具必须提示核对目标表。
+    expect_failure(binary.with_name("migration_commit_test"), b"Migration commit not confirmed", "--source", "raw")
+    require(sql("SELECT COUNT(*) FROM user") == "3", "未覆盖已提交但应答丢失的情况")
+    sql("DELETE FROM user")
+    print("第二遍读取中断、行数不符、读完后超时及写提交应答丢失通过", flush=True)
+
+
 def check_migration(binary):
     tool = binary.with_name("migrate_users")
     form = ("--source", "form")
     raw = ("--source", "raw")
     expect_failure(tool, b"--source")
     expect_failure(tool, b"--source", "--source", "unknown")
-
-    def legacy(rows):
-        # 使用十六进制传输合成字段，保持转义符及原始字节不变。
-        values = ",".join(f"(X'{n.encode().hex()}', X'{p.encode().hex()}')" for n, p in rows)
-        sql("DELETE FROM user_legacy; INSERT INTO user_legacy VALUES " + values)
 
     secret = secrets.token_hex(12)
     # 旧表中的编码长度可以超过 100，限制应用在解码后的字节上。
@@ -415,6 +508,9 @@ def main():
             env = dict(os.environ, TWS_DB_PASSWORD=db_password)
             del env["TWS_DB_PASSWORD_FILE"]
             subprocess.run([binary.with_name("db_pool_test")], env=env, check=True, timeout=15)
+            check_migration_charset(binary)
+            check_migration_timeout(binary)
+            check_migration_stream(binary)
             check_migration(binary)
             for actor in (0, 1):
                 check_registration(binary, work, actor, db_password)

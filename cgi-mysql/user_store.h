@@ -15,7 +15,7 @@ public:
     Result login(std::string_view name, std::string_view password);
 
     // 仅供离线迁移工具使用，旧表保持只读。
-    void migrate_legacy(LegacySource source);
+    static void migrate_legacy(LegacySource source);
 
 private:
     ConnPool& pool_;

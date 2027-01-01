@@ -15,7 +15,7 @@
 using namespace std;
 
 namespace {
-using Handle = unique_ptr<MYSQL, decltype(&mysql_close)>;
+using Handle = MysqlConnection;
 
 // 只在建连时读取口令，连接池和 HTTP 对象均不保存配置副本。
 struct DbPassword {
@@ -76,6 +76,15 @@ struct ThreadContext {
     bool ready = mysql_thread_init() == 0;
     ~ThreadContext() { if (ready) mysql_thread_end(); }
 };
+}
+
+MysqlConnection open_migration_connection() {
+    auto conn = connect_db();
+    // 预检时写连接空闲，结果集发送完后读连接可能在等待逐行哈希。
+    if (mysql_query(conn.get(), "SET SESSION wait_timeout = "
+                                "CAST(GREATEST(@@SESSION.wait_timeout, 28800) AS UNSIGNED)"))
+        throw runtime_error("Cannot configure migration session timeout");
+    return conn;
 }
 
 struct ConnPool::State {
