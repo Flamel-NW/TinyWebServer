@@ -1,9 +1,10 @@
-"""对本机 TinyWebServer 做隔离测试。依赖 Linux /proc、wrk 和 MySQL 8。"""
+"""对本机 TinyWebServer 做隔离测试。依赖 Linux /proc 和 MySQL 8，长连接吞吐测试还需 wrk。"""
 
 import argparse
 import json
 import os
 from pathlib import Path
+import resource
 import secrets
 import shutil
 import statistics
@@ -11,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from concurrency import HOST, get_page, server
+from concurrency import HOST, exercise_linger, get_page, main_cpu_ns, server
 from database_integration import SCHEMA, mysql_instance, sql
 
 # 只在结束时读取统计数据，不在 wrk 的每次响应路径中运行 Lua。
@@ -31,11 +32,6 @@ def rss_kib(pid):
             if line.startswith("Rss:"):
                 return int(line.split()[1])
     raise RuntimeError("无法读取服务进程 RSS")
-
-
-def main_cpu_ns(pid):
-    # 主线程运行 epoll 事件循环。只统计实际占用 CPU 的时间，排除等待和工作线程。
-    return int(Path(f"/proc/{pid}/task/{pid}/schedstat").read_text().split()[0])
 
 
 def measure(pid, port, script, clients, seconds):
@@ -84,10 +80,18 @@ def main():
     parser.add_argument("--clients", type=int, default=128)
     parser.add_argument("--seconds", type=int, default=4)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--idle-connections", type=int, help="启用 -o 1 混合测试，指定空闲长连接数")
+    parser.add_argument("--requests", type=int, default=1024, help="混合测试每轮的短连接请求数")
     args = parser.parse_args()
-    if not shutil.which("wrk"):
+    if args.idle_connections is not None:
+        if args.idle_connections < 1 or not 1 <= args.clients <= args.requests or args.rounds < 1:
+            parser.error("混合测试的连接数和轮数必须为正，短连接请求数不能低于并发数")
+        limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        if args.idle_connections + args.clients + 64 > limit:
+            parser.error("文件描述符不足，请提高 ulimit -Sn 或减少连接数")
+    elif not shutil.which("wrk"):
         parser.error("需要先安装 wrk")
-    if args.clients < 2 or args.clients % 2 or args.rounds < 1 or args.seconds < 1:
+    elif args.clients < 2 or args.clients % 2 or args.rounds < 1 or args.seconds < 1:
         parser.error("并发数需为正偶数，轮数和秒数需为正整数")
     binaries = [binary.resolve(strict=True) for binary in args.binaries]
     os.environ.pop("MYSQL_PWD", None)
@@ -111,7 +115,11 @@ def main():
                 start = n % len(binaries)
                 for binary in binaries[start:] + binaries[:start]:
                     for actor in (0, 1):
-                        row = run(binary, actor, script, args)
+                        if args.idle_connections is None:
+                            row = run(binary, actor, script, args)
+                        else:
+                            row = exercise_linger(binary, actor, args.idle_connections,
+                                                  args.clients, args.requests)
                         results.setdefault((binary, actor), []).append(row)
                         print(json.dumps(dict(binary=str(binary), actor=actor, run=n+1, **row)), flush=True)
             for (binary, actor), rows in results.items():

@@ -6,6 +6,7 @@ import contextlib
 import http.client
 import os
 from pathlib import Path
+import selectors
 import socket
 import subprocess
 import threading
@@ -74,6 +75,85 @@ def server(binary, actor, mode, cwd=ROOT, extra_args=()):
 
 def fd_count(proc):
     return len(list(Path(f"/proc/{proc.pid}/fd").iterdir()))
+
+
+def main_cpu_ns(pid):
+    # 主线程运行 epoll 事件循环。只统计实际占用 CPU 的时间，排除等待和工作线程。
+    return int(Path(f"/proc/{pid}/task/{pid}/schedstat").read_text().split()[0])
+
+
+def keep_alive(sock):
+    sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+    with http.client.HTTPResponse(sock) as reply:
+        reply.begin()
+        if reply.status != 200 or reply.will_close or reply.read() != PAGES["/"]:
+            raise RuntimeError("空闲长连接未能复用或首页内容不符")
+
+
+def short_requests(port, clients, count):
+    # 固定并发窗口。延迟从开始建连算到读完响应并收到服务端 EOF。
+    latencies = []
+    with selectors.DefaultSelector() as pending:
+        try:
+            while len(latencies) < count:
+                while len(pending.get_map()) < min(clients, count - len(latencies)):
+                    start = time.perf_counter_ns()
+                    sock = socket.create_connection((HOST, port), timeout=5)
+                    pending.register(sock, selectors.EVENT_READ, (start, bytearray()))
+                    sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    sock.setblocking(False)
+                ready = pending.select(timeout=5)
+                if not ready:
+                    raise TimeoutError("短连接等待首页或 EOF 超时")
+                for key, _ in ready:
+                    sock = key.fileobj
+                    start, response = key.data
+                    try:
+                        chunk = sock.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    if chunk:
+                        response.extend(chunk)
+                        continue
+                    latencies.append((time.perf_counter_ns() - start) / 1000)
+                    pending.unregister(sock)
+                    sock.close()
+                    header, _, body = response.partition(b"\r\n\r\n")
+                    if not header.startswith(b"HTTP/1.1 200 ") or body != PAGES["/"]:
+                        raise RuntimeError("短连接首页状态或响应正文不符")
+        finally:
+            for key in pending.get_map().values():
+                key.fileobj.close()
+    return latencies
+
+
+def exercise_linger(binary, actor, idle, clients, count):
+    with server(binary, actor, 3, extra_args=("-o", "1")) as (proc, port), \
+            contextlib.ExitStack() as stack:
+        background = []
+        for _ in range(idle):
+            sock = stack.enter_context(socket.create_connection((HOST, port), timeout=5))
+            keep_alive(sock)
+            background.append(sock)
+        baseline = fd_count(proc)
+        before = main_cpu_ns(proc.pid)
+        start = time.perf_counter()
+        latencies = short_requests(port, clients, count)
+        elapsed = time.perf_counter() - start
+        # 服务端收到客户端 FIN 后才真正释放延迟关闭的连接。
+        for _ in range(100):
+            if fd_count(proc) == baseline:
+                break
+            time.sleep(0.02)
+        else:
+            raise RuntimeError("短连接未回收或背景连接意外关闭")
+        cpu = main_cpu_ns(proc.pid) - before
+        keep_alive(background[0])
+        keep_alive(background[-1])
+    latencies.sort()
+    return dict(requests=count, rps=round(count / elapsed), idle_connections=idle,
+                p99_us=round(latencies[(99 * count - 1) // 100]),
+                loop_cpu_us=round(cpu / count / 1000, 3))
 
 
 def exercise(binary, actor, mode, clients, rounds):
@@ -145,7 +225,7 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--clients", type=int, default=32)
     parser.add_argument("--rounds", type=int, default=16)
-    parser.add_argument("--timeouts", action="store_true", help="额外验证 15 秒超时与续期")
+    parser.add_argument("--timeouts", action="store_true", help="额外验证空闲超时、续期与混合连接延迟关闭")
     args = parser.parse_args()
     if not Path(os.environ.get("MYSQL_UNIX_PORT", "")).is_socket():
         parser.error("请用 MYSQL_UNIX_PORT 指定本地 MySQL 测试套接字")
@@ -153,6 +233,9 @@ def main():
         for mode in range(4):
             exercise(args.binary.resolve(), actor, mode, args.clients, args.rounds)
     if args.timeouts:
+        for actor in (0, 1):
+            exercise_linger(args.binary.resolve(), actor, 128, 16, 128)
+            print(f"actor={actor} 延迟关闭下 128 条长连接与 128 次短连接请求通过", flush=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             checks = [pool.submit(check_timeouts, args.binary.resolve(), actor) for actor in (0, 1)]
             for check in checks:

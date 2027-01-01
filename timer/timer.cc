@@ -2,53 +2,74 @@
 
 #include <climits>
 
-void TimerList::add_timer(TimerUtil* timer) {
-    // 新建和续期通常都在尾部，同一时刻到期的节点保持插入顺序。
-    TimerUtil* prev = tail_;
-    while (prev && prev->expire > timer->expire)
-        prev = prev->pre;
+bool TimerList::earlier(const TimerUtil* a, const TimerUtil* b) {
+    // 同一截止时间按入堆顺序处理，原地续期不改变该顺序。
+    return a->expire < b->expire || (a->expire == b->expire && a->order_ < b->order_);
+}
 
-    timer->pre = prev;
-    timer->next = prev ? prev->next : head_;
-    if (prev)
-        prev->next = timer;
-    else
-        head_ = timer;
-    if (timer->next)
-        timer->next->pre = timer;
-    else
-        tail_ = timer;
+void TimerList::place(std::size_t index, TimerUtil* timer) {
+    heap_[index] = timer;
+    timer->index_ = index;
+}
+
+// 直接从节点所在位置调整，提前和延后都只经过一条堆路径。
+void TimerList::adjust(std::size_t index) {
+    auto* timer = heap_[index];
+    const auto start = index;
+    while (index > 0) {
+        const auto parent = (index - 1) / 2;
+        if (!earlier(timer, heap_[parent]))
+            break;
+        place(index, heap_[parent]);
+        index = parent;
+    }
+    if (index == start) {
+        while (index < heap_.size() / 2) {
+            auto child = index * 2 + 1;
+            if (child + 1 < heap_.size() && earlier(heap_[child + 1], heap_[child]))
+                ++child;
+            if (!earlier(heap_[child], timer))
+                break;
+            place(index, heap_[child]);
+            index = child;
+        }
+    }
+    place(index, timer);
+}
+
+void TimerList::add_timer(TimerUtil* timer) {
+    if (timer->index_ != TimerUtil::detached) {
+        modify_timer(timer);
+        return;
+    }
+    heap_.push_back(timer);
+    timer->order_ = next_order_++;
+    adjust(heap_.size() - 1);
 }
 
 void TimerList::del_timer(TimerUtil* timer) {
-    if (timer->pre)
-        timer->pre->next = timer->next;
-    else if (timer == head_)
-        head_ = timer->next;
-    else
-        return; // 已摘除
-
-    if (timer->next)
-        timer->next->pre = timer->pre;
-    else
-        tail_ = timer->pre;
-    timer->pre = timer->next = nullptr;
+    const auto index = timer->index_;
+    if (index >= heap_.size() || heap_[index] != timer)
+        return;
+    timer->index_ = TimerUtil::detached;
+    heap_[index] = heap_.back();
+    heap_.pop_back();
+    if (index < heap_.size())
+        adjust(index);
 }
 
 void TimerList::modify_timer(TimerUtil* timer) {
-    if ((!timer->next || timer->expire <= timer->next->expire) &&
-        (!timer->pre || timer->pre->expire <= timer->expire))
-        return;
-    del_timer(timer);
-    add_timer(timer);
+    const auto index = timer->index_;
+    if (index < heap_.size() && heap_[index] == timer)
+        adjust(index);
 }
 
 int TimerList::wait_ms(TimerUtil::Clock::time_point now) const {
-    if (!head_)
+    if (heap_.empty())
         return -1;
-    if (head_->expire <= now)
+    if (heap_.front()->expire <= now)
         return 0;
-    const auto delay = head_->expire - now;
+    const auto delay = heap_.front()->expire - now;
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(delay);
     if (ms < delay)
         ms += std::chrono::milliseconds(1);
@@ -56,9 +77,9 @@ int TimerList::wait_ms(TimerUtil::Clock::time_point now) const {
 }
 
 TimerUtil* TimerList::pop_expired(TimerUtil::Clock::time_point now) {
-    if (!head_ || head_->expire > now)
+    if (heap_.empty() || heap_.front()->expire > now)
         return nullptr;
-    TimerUtil* timer = head_;
+    TimerUtil* timer = heap_.front();
     del_timer(timer);
     return timer;
 }

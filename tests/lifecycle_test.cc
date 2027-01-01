@@ -6,9 +6,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <future>
+#include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -31,30 +35,86 @@ void test_timers() {
     check(timers.wait_ms(first.expire - microseconds(50)) == 1);
     check(timers.wait_ms(first.expire) == 0);
 
-    // 等时续期，再把头节点移到尾部。
+    // 等时续期保持先后顺序。弹出后重新加入，再将最早的期限延后。
     timers.modify_timer(&first);
-    check(first.pre == nullptr && first.next == &second);
+    check(timers.pop_expired(first.expire) == &first);
+    timers.add_timer(&first);
+    timers.add_timer(&first);
+    second.expire = now + seconds(3);
+    timers.modify_timer(&second);
+    check(timers.wait_ms(now) == 1000);
     first.expire = now + seconds(3);
     timers.modify_timer(&first);
-    check(second.pre == nullptr && second.next == &third);
-    check(third.next == &first && first.pre == &third && first.next == nullptr);
-
-    third.expire = now + seconds(4);
-    timers.modify_timer(&third);
-    check(first.next == &third && third.pre == &first);
+    check(timers.wait_ms(now) == 2000);
+    second.expire = now + seconds(1);
+    timers.modify_timer(&second);
     timers.del_timer(&first);
-    check(second.next == &third && third.pre == &second);
+    timers.del_timer(&first);
+    timers.modify_timer(&first);
     check(timers.pop_expired(now) == nullptr);
     check(timers.pop_expired(now + seconds(1)) == &second);
-    check(timers.pop_expired(now + seconds(4)) == &third);
+    check(timers.pop_expired(now + seconds(2)) == &third);
     check(timers.wait_ms(now) == -1 && timers.pop_expired(now + seconds(5)) == nullptr);
 
+    first.expire = now + hours(24 * 30);
     timers.add_timer(&first);
-    timers.del_timer(&first);
-    timers.del_timer(&first);
+    check(timers.wait_ms(now) == INT_MAX);
+    TimerUtil listener{0, now + milliseconds(10)};
+    timers.add_timer(&listener);
+    check(timers.pop_expired(listener.expire) == &listener);
     timers.add_timer(&second);
-    check(timers.pop_expired(now + seconds(2)) == &second);
+    check(timers.pop_expired(second.expire) == &second);
+    timers.del_timer(&first);
     check(timers.wait_ms(now) == -1);
+}
+
+void test_timer_ordering() {
+    using namespace std::chrono;
+    using Time = TimerUtil::Clock::time_point;
+    // 以独立的有序集合核对堆，使用窄时间窗口反复制造相同截止时间。
+    std::vector<TimerUtil> nodes(257);
+    std::vector<uint64_t> order(nodes.size());
+    std::set<std::tuple<Time, uint64_t, size_t>> expected;
+    uint64_t sequence = 0;
+    std::mt19937 rng(42);
+    TimerList timers;
+    Time now{};
+    auto expire = [&] {
+        while (!expected.empty() && std::get<0>(*expected.begin()) <= now) {
+            const auto i = std::get<2>(*expected.begin());
+            check(timers.pop_expired(now) == &nodes[i]);
+            order[i] = 0;
+            expected.erase(expected.begin());
+        }
+        check(!timers.pop_expired(now));
+        check(timers.wait_ms(now) == (expected.empty() ? -1 :
+            duration_cast<milliseconds>(std::get<0>(*expected.begin()) - now).count()));
+    };
+    for (int step = 0; step < 20000; ++step) {
+        const auto i = rng() % nodes.size();
+        auto& node = nodes[i];
+        if (order[i])
+            check(expected.erase({node.expire, order[i], i}) == 1);
+        if (rng() % 4 == 0) {
+            timers.del_timer(&node);
+            order[i] = 0;
+        } else {
+            node.expire = now + milliseconds(rng() % 32);
+            if (order[i]) {
+                timers.modify_timer(&node);
+            } else {
+                timers.add_timer(&node);
+                order[i] = ++sequence;
+            }
+            expected.emplace(node.expire, order[i], i);
+        }
+        if (step % 12 == 0)
+            now += milliseconds(1);
+        expire();
+    }
+    now += milliseconds(32);
+    expire();
+    check(expected.empty());
 }
 
 void test_pool() {
@@ -216,6 +276,8 @@ void test_queue_concurrent() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "timer")
         test_timers();
+    else if (argc == 2 && std::string(argv[1]) == "timer_ordering")
+        test_timer_ordering();
     else if (argc == 2 && std::string(argv[1]) == "pool")
         test_pool();
     else if (argc == 2 && std::string(argv[1]) == "cancel")
